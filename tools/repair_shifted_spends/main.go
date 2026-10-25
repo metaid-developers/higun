@@ -38,8 +38,8 @@ type move struct {
 //   default         read-only scan, prints planned moves
 //   -apply          perform the moves and row rewrites
 //   -clear-balance  additionally delete tracked address_balance rows for
-//                   every touched address so /balance recomputes from the
-//                   repaired stores
+//                   every touched address and every -addresses entry so
+//                   /balance recomputes from the repaired stores
 func main() {
 	var (
 		addresses  = flag.String("addresses", "", "comma-separated addresses whose spend rows to repair")
@@ -48,7 +48,7 @@ func main() {
 		cpuCores   = flag.Int("cpu", 1, "CPU cores for storage tuning")
 		memoryGB   = flag.Int("memory", 2, "memory GB for storage tuning")
 		apply      = flag.Bool("apply", false, "write repairs (default: scan only)")
-		clearBals  = flag.Bool("clear-balance", false, "also delete tracked address_balance rows for touched addresses")
+		clearBals  = flag.Bool("clear-balance", false, "also delete tracked address_balance rows for touched addresses and -addresses entries")
 		movesFile  = flag.String("moves-file", "", "CSV from,to,record with explicit relocations for records the vout-aware scan cannot resolve (e.g. records stuck on rows whose confirmed content was destroyed); verified offline against the node")
 	)
 	flag.Parse()
@@ -275,7 +275,14 @@ func main() {
 
 	if *clearBals {
 		cleared := 0
+		clearSet := map[string]bool{}
 		for addr := range touchedRows {
+			clearSet[addr] = true
+		}
+		for addr := range seedAddresses {
+			clearSet[addr] = true
+		}
+		for addr := range clearSet {
 			if err := balanceStore.Delete([]byte(addr)); err != nil {
 				log.Fatalf("clear balance row %s: %v", addr, err)
 			}

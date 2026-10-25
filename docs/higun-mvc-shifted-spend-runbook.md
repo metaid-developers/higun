@@ -70,3 +70,33 @@ sudo docker start higun_new
 
 - 其它地址可能残留同样的错归属记录（本工具按需扩 `-addresses` 即可增量修复；全量扫描可仿照 tools/scan_missing_spends 做 shard 遍历版）。
 - 监控点：`[UTXO] WARNING: N unresolved dbQueryPoints` 每日增量应趋近于 0；不再增长说明归属链路已闭合。
+
+## 2026-10-25 增量修复（两个用户反馈地址）
+
+用户反馈 14tCnL2uyfnbpKHfEC7ro53JccxQyFbo2u、1GBaPNmYdRsivpYn2vtHM1NcJBj8gRsugj 钱包转账报 Insufficient balance。诊断结论：同款幻影余额——每个地址一个大额 vout=2 UTXO 在链上已花费但 spendStore 无记录（节点 gettxout 逐 outpoint 验证）：
+
+- addr1：`8888f24e…:2` = 1,964,953,902,191 sat，2026-06-22 被 `769e574a…` 花费（blocktime 1782103591，高度 178466）
+- addr2：`2994fc81…:2` = 412,328,293,705 sat，2026-06-22 被 `3b9cb327…` 花费（blocktime 1782126434，高度 178502；同一 tx 的另一笔花费 2b41b920:2 有记录，此笔被 unresolved 丢弃）
+
+花费方定位方法：节点全链区块扫描（`getblockbyheight <h> 2` 字节级子串搜 vin 引用，27,371 块 / 454s，脚本存 47.239.239.128:/tmp/scan_spender.py）+ `getrawtransaction` 复核。`grep_spend_store` 对 sandbox 全库 grep 确认两笔记录是被丢弃而非错归属到其它地址。
+
+修复（停容器窗口 7 秒）：
+
+```bash
+# 注意：生产活库是 /mnt2/higun_from_8_217/data（docker bind → /app/data），
+# 不是 /mvc/higun_mvc/data（那是 2026-05-30 从 8.217 迁移前的旧快照，spend 行停在 5 月底）
+/tmp/fix_single_spend -data-dir /mnt2/higun_from_8_217/data -shards 4 \
+  -address 14tCnL2uyfnbpKHfEC7ro53JccxQyFbo2u \
+  -record 8888f24e8de28300e519b934c9adc4517bea7f76929c5b6033a740a621ea2d15:2@1782103591@769e574a11a7ae6b92f41440b0032cb36cfc6b99258a572e3c94746d5121c9e2
+/tmp/fix_single_spend -data-dir /mnt2/higun_from_8_217/data -shards 4 \
+  -address 1GBaPNmYdRsivpYn2vtHM1NcJBj8gRsugj \
+  -record 2994fc817a5bd51b0c7a1ea4b9029f7adf7317ab252f149ba3b5c2c70170568f:2@1782126434@3b9cb3276559c8af9572f39ea5217337f3f5a0cf5c55616c939c497dd9a60818
+/tmp/repair_shifted_spends -data-dir /mnt2/higun_from_8_217/data -shards 4 -apply -clear-balance \
+  -addresses 14tCnL2uyfnbpKHfEC7ro53JccxQyFbo2u,1GBaPNmYdRsivpYn2vtHM1NcJBj8gRsugj
+```
+
+验收：addr1 `/balance` = 98,597,267,382 sat / 1 UTXO（= /utxos = 节点真值）；addr2 = 9,238 sat / 15（8,878 + 347 + 13×1 sat 灰尘）；mvc_browser 立即同步回真值；回归地址 13ZLeYbq… 观测值不变；panic 0。
+
+资金去向（用户沟通用）：addr2 的 4,123.28 MVC 于 6-22 由 `3b9cb327…` 整笔（含 2,040.4 MVC 合计 6,163.7 MVC）打给 `1EQJ4PQ3HTxhxR56NvfAus4daAzjqSL7qk`；addr1 的僵尸 UTXO 被 `769e574a…` 归并后 2,162.85 MVC 找零回 addr1 自身，后经自有链路消耗至 985.97 MVC。
+
+本次工具变更：`repair_shifted_spends -clear-balance` 的清除范围从 touchedRows 扩为 touchedRows ∪ `-addresses`（无 moves 的纯补录场景也能清缓存行）。
