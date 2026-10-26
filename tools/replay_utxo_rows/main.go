@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +47,7 @@ func main() {
 		rpcUser    = flag.String("rpc-user", "", "node RPC user")
 		rpcPass    = flag.String("rpc-pass", "", "node RPC password")
 		txidsFlag  = flag.String("txids", "", "comma-separated txids to replay (skips the full scan)")
+		txidsFile  = flag.String("txids-file", "", "file with one txid per line to replay (skips the full scan)")
 		apply      = flag.Bool("apply", false, "rewrite rows (default: report only)")
 		limit      = flag.Int("limit", 0, "stop after N rewrites (0 = no limit)")
 		workers    = flag.Int("workers", 4, "concurrent node fetches during -apply")
@@ -91,10 +93,21 @@ func main() {
 
 	// Phase 1: collect polluted txids.
 	var candidates []string
-	if *txidsFlag != "" {
+	if *txidsFlag != "" || *txidsFile != "" {
 		for _, t := range strings.Split(*txidsFlag, ",") {
 			if t = strings.TrimSpace(t); t != "" {
 				candidates = append(candidates, t)
+			}
+		}
+		if *txidsFile != "" {
+			content, err := os.ReadFile(*txidsFile)
+			if err != nil {
+				log.Fatalf("read -txids-file: %v", err)
+			}
+			for _, line := range strings.Split(string(content), "\n") {
+				if t := strings.TrimSpace(line); t != "" {
+					candidates = append(candidates, t)
+				}
 			}
 		}
 	} else {
