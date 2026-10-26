@@ -106,3 +106,10 @@ sudo docker start higun_new
 - `tools/replay_utxo_rows`（根治存量污染）：扫描 utxoStore 中无 vout 字段的纯 3 字段行（`-txids` 可指定），`-apply` 时按节点 `getrawtransaction` 重建为完整 4 字段快照行（与 indexIncome 序列化一致，幂等，健康行一律跳过；需停容器独占锁）。sandbox 已验证两个僵尸 tx 行 2→3 条目修复正确。全量重放后 processSpend 按显式 vout 归属，unresolved 丢弃与幻影的根源闭合。
 - `tools/check_balance_drift`（防再犯）：纯 HTTP 抽样对账，不碰 Pebble 可随时跑/挂 cron。原理：健康地址 `balance − confirmed_utxo_sum ≤ (balance_count − utxo_count) × 1000 + tolerance`，超界即漂移（缺花费记录或收入错归属两类污染都能抓）；抽样源 = 节点最近 N 块的活跃输出地址 + 显式列表；发现漂移退出码 1。生产首跑（5 块 38 地址）即发现 17 个漂移候选，其中 `1Nc1zjzo…` 确认为**收入行错归属**类（1,102.4 MVC 链上未花、金额一致，但输出真实归属别的地址，校验器按地址不符拒绝 → /utxos=0、/balance 虚高）——修复此类需把 income 行迁回真实归属地址，工具待补。
 - 全库排查流水线：活库被容器持锁，只读并发打开会失败；先 `ionice -c3 rsync` 拷贝 income+spend（~103GB）到 `/mnt2/scan_snapshot`，再对快照跑 `scan_missing_spends -data-dir /mnt2/scan_snapshot -top 200 -min-value 100000000`（结果 /tmp/scan_missing_results.log），最后对 top 候选用节点 gettxout 审计（47.239.239.128:/tmp/audit_addr.py）分类缺花费 vs 错归属。
+
+## 2026-10-26 晚间：第三地址修复、全库重放取消、巡检上线
+
+- 第三个反馈地址 1Htq9b3ZGo28FmwaRqxLevHbiWKft7CRXS 同款修复：僵尸 `a4d5577e…:4`（30,577.9 MVC）被 `af6c7b4a…` 于 6-22 花费（高度 178,466），找零回本人地址。补录+清缓存后三地址（14tCnL…/1GBaPN…/1Htq9b…）全部通过节点级逐 outpoint 金标准核验。收款方 1EQJ4PQ3…（125,858 MVC）核验健康无需修复。
+- **全库 utxo 重放取消**：快照扫描 9,200 万+行"无 vout"且 100% 命中——4 字段（带 vout）格式 2026-05-30（8ac062a）才引入，此前确认行本就 3 字段，另有海量未上链 mempool 行；"无 vout=污染"对存量不成立。此后以症状驱动流水线替代：drift 巡检 → 节点审计定位僵尸 → fix_spend_batch 补录（秒级窗口）。replay_utxo_rows 保留作定向修复（-txids）。
+- drift 巡检上线：`/mvc/higun_mvc/tools/check_balance_drift` + `drift_cron.sh`，crontab 每天 08:10，日志 /var/log/higun_drift.log（漂移 exit 1）。
+- 运维教训（两次生产降级事故）：2 核生产机重活必须串行+限速（nice/ionice/GOMEMLIMIT/WORKERS=1），任何停机/降级前告知用户、超 15 分钟立即通报；/tmp 重启即清，工具与中间产物放 /mvc/higun_mvc/tools 或及时重传。
