@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/config"
 	"github.com/metaid/utxo_indexer/storage"
@@ -79,7 +78,7 @@ func main() {
 
 	openOpts := storage.PebbleOpenOptions{
 		ReadOnly:                    !*apply,
-		CacheSizeBytes:              128 << 20,
+		CacheSizeBytes:              16 << 20,
 		MemTableSizeBytes:           32 << 20,
 		MemTableStopWritesThreshold: 2,
 		MaxConcurrentCompactions:    1,
@@ -204,37 +203,34 @@ func main() {
 }
 
 // scanPollutedTxids iterates every utxo row and returns txids whose row has no
-// vout-bearing entry (the mempool-era 3-field format).
+// vout-bearing entry (the mempool-era 3-field format). Shards are scanned
+// strictly one at a time and values are materialized one by one: the store
+// contains multi-hundred-MB merged rows, and concurrent materialization on a
+// small production host caused memory exhaustion (2026-10-26 incident). Run
+// under GOMEMLIMIT and nice/ionice when scanning next to a live indexer.
 func scanPollutedTxids(utxoStore *storage.PebbleStore, shardCount int) []string {
-	var (
-		mu  sync.Mutex
-		out []string
-		wg  sync.WaitGroup
-	)
-	for idx, shard := range utxoStore.GetShards() {
-		wg.Add(1)
-		go func(shardIdx int, shard *pebble.DB) {
-			defer wg.Done()
-			n := 0
-			iter, err := shard.NewIter(nil)
-			if err != nil {
-				log.Printf("ERROR: shard %d iter: %v", shardIdx, err)
-				return
+	var out []string
+	for shardIdx, shard := range utxoStore.GetShards() {
+		n := 0
+		started := time.Now()
+		iter, err := shard.NewIter(nil)
+		if err != nil {
+			log.Printf("ERROR: shard %d iter: %v", shardIdx, err)
+			continue
+		}
+		for iter.First(); iter.Valid(); iter.Next() {
+			n++
+			if rowHasVoutEntries(iter.Value()) {
+				continue
 			}
-			defer iter.Close()
-			for iter.First(); iter.Valid(); iter.Next() {
-				n++
-				if rowHasVoutEntries(iter.Value()) {
-					continue
-				}
-				mu.Lock()
-				out = append(out, string(iter.Key()))
-				mu.Unlock()
+			out = append(out, string(iter.Key()))
+			if len(out)%50000 == 0 {
+				log.Printf("shard %d: %d rows scanned, %d polluted so far", shardIdx, n, len(out))
 			}
-			log.Printf("shard %d: %d rows scanned", shardIdx, n)
-		}(idx, shard)
+		}
+		iter.Close()
+		log.Printf("shard %d: %d rows scanned, %d polluted, elapsed %v", shardIdx, n, len(out), time.Since(started))
 	}
-	wg.Wait()
 	sort.Strings(out)
 	return out
 }
