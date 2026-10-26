@@ -100,3 +100,9 @@ sudo docker start higun_new
 资金去向（用户沟通用）：addr2 的 4,123.28 MVC 于 6-22 由 `3b9cb327…` 整笔（含 2,040.4 MVC 合计 6,163.7 MVC）打给 `1EQJ4PQ3HTxhxR56NvfAus4daAzjqSL7qk`；addr1 的僵尸 UTXO 被 `769e574a…` 归并后 2,162.85 MVC 找零回 addr1 自身，后经自有链路消耗至 985.97 MVC。
 
 本次工具变更：`repair_shifted_spends -clear-balance` 的清除范围从 touchedRows 扩为 touchedRows ∪ `-addresses`（无 moves 的纯补录场景也能清缓存行）。
+
+## 2026-10-26 跟进：排查与根治工具
+
+- `tools/replay_utxo_rows`（根治存量污染）：扫描 utxoStore 中无 vout 字段的纯 3 字段行（`-txids` 可指定），`-apply` 时按节点 `getrawtransaction` 重建为完整 4 字段快照行（与 indexIncome 序列化一致，幂等，健康行一律跳过；需停容器独占锁）。sandbox 已验证两个僵尸 tx 行 2→3 条目修复正确。全量重放后 processSpend 按显式 vout 归属，unresolved 丢弃与幻影的根源闭合。
+- `tools/check_balance_drift`（防再犯）：纯 HTTP 抽样对账，不碰 Pebble 可随时跑/挂 cron。原理：健康地址 `balance − confirmed_utxo_sum ≤ (balance_count − utxo_count) × 1000 + tolerance`，超界即漂移（缺花费记录或收入错归属两类污染都能抓）；抽样源 = 节点最近 N 块的活跃输出地址 + 显式列表；发现漂移退出码 1。生产首跑（5 块 38 地址）即发现 17 个漂移候选，其中 `1Nc1zjzo…` 确认为**收入行错归属**类（1,102.4 MVC 链上未花、金额一致，但输出真实归属别的地址，校验器按地址不符拒绝 → /utxos=0、/balance 虚高）——修复此类需把 income 行迁回真实归属地址，工具待补。
+- 全库排查流水线：活库被容器持锁，只读并发打开会失败；先 `ionice -c3 rsync` 拷贝 income+spend（~103GB）到 `/mnt2/scan_snapshot`，再对快照跑 `scan_missing_spends -data-dir /mnt2/scan_snapshot -top 200 -min-value 100000000`（结果 /tmp/scan_missing_results.log），最后对 top 候选用节点 gettxout 审计（47.239.239.128:/tmp/audit_addr.py）分类缺花费 vs 错归属。
