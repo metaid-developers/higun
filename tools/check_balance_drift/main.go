@@ -80,19 +80,20 @@ func main() {
 		checked   int
 		apiErrors int
 	)
-	start := time.Now()
-	for _, addr := range list {
+
+	// check runs the drift test for one address; confirmed=false on API error.
+	check := func(addr string) (driftResult, bool) {
 		bal, err := api.balance(addr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "balance %s: %v\n", addr, err)
 			apiErrors++
-			continue
+			return driftResult{}, false
 		}
 		utxos, err := api.utxos(addr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "utxos %s: %v\n", addr, err)
 			apiErrors++
-			continue
+			return driftResult{}, false
 		}
 		checked++
 		sum, count := int64(0), int64(0)
@@ -103,14 +104,37 @@ func main() {
 			sum += u.Amount
 			count++
 		}
-		r := evaluate(addr, bal.ConfirmedSatoshi, bal.ConfirmedCount, sum, count, *toleranceSat)
-		if *verbose || r.Drift {
-			fmt.Printf("%s balance=%d(%d) utxos=%d(%d) hidden=%d bound=%d drift=%v\n",
-				addr, bal.ConfirmedSatoshi, bal.ConfirmedCount, sum, count, r.HiddenSat, r.BoundSat, r.Drift)
+		return evaluate(addr, bal.ConfirmedSatoshi, bal.ConfirmedCount, sum, count, *toleranceSat), true
+	}
+
+	start := time.Now()
+	for _, addr := range list {
+		r, ok := check(addr)
+		if !ok {
+			continue
+		}
+		if *verbose {
+			fmt.Printf("%s balance=%d hidden=%d bound=%d drift=%v\n",
+				addr, r.Balance, r.HiddenSat, r.BoundSat, r.Drift)
 		}
 		if r.Drift {
 			drifted = append(drifted, r)
 		}
+	}
+
+	// Second pass: mempool→confirm transitions (and mempool-written income
+	// rows) can look like drift for a few minutes. Re-check drifted addresses
+	// once after a short delay and only report drifts that persist.
+	if len(drifted) > 0 {
+		time.Sleep(30 * time.Second)
+		persistent := make([]driftResult, 0, len(drifted))
+		for _, r := range drifted {
+			r2, ok := check(r.Address)
+			if ok && r2.Drift {
+				persistent = append(persistent, r2)
+			}
+		}
+		drifted = persistent
 	}
 
 	summary := map[string]interface{}{
