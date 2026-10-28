@@ -14,6 +14,7 @@ import (
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/indexer"
+	"github.com/metaid/utxo_indexer/inscription"
 	"github.com/metaid/utxo_indexer/mempool"
 	"github.com/metaid/utxo_indexer/storage"
 	"github.com/metaid/utxo_indexer/wallet"
@@ -845,6 +846,19 @@ func (s *Server) checkUtxo(c *gin.Context) {
 
 		utxoInfo.SpendInfo = spendInfo
 		utxoInfoMap[outPoint] = utxoInfo
+	}
+
+	// Attach inscription carrier marks for the queried outpoints.
+	if carriers := s.indexer.GetCarrierEntries(req.OutPoints); len(carriers) > 0 {
+		for outPoint, entries := range carriers {
+			utxoInfo, ok := utxoInfoMap[outPoint]
+			if !ok {
+				continue
+			}
+			utxoInfo.InscriptionIds, utxoInfo.InscriptionTypes = inscription.EntriesToFields(entries)
+			utxoInfo.IsInscriptionCarrier = true
+			utxoInfoMap[outPoint] = utxoInfo
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"code": 2000, "msg": "ok", "data": utxoInfoMap})
