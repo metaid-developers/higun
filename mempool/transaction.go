@@ -17,6 +17,7 @@ import (
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/config"
+	"github.com/metaid/utxo_indexer/inscription"
 	"github.com/metaid/utxo_indexer/storage"
 )
 
@@ -24,6 +25,7 @@ import (
 type MempoolManager struct {
 	mu              sync.RWMutex         // protects MempoolIncomeDB and MempoolSpendDB during rebuild
 	utxoStore       *storage.PebbleStore // Main UTXO storage, using sharding
+	carrierStore    *storage.PebbleStore // Inscription carrier store (outpoint -> entries)
 	MempoolIncomeDB *storage.SimpleDB    // Mempool income database
 	MempoolSpendDB  *storage.SimpleDB    // Mempool spend database
 	chainCfg        *chaincfg.Params
@@ -32,7 +34,7 @@ type MempoolManager struct {
 }
 
 // NewMempoolManager creates a new mempool manager
-func NewMempoolManager(basePath string, utxoStore *storage.PebbleStore, chainCfg *chaincfg.Params, zmqAddress []string) *MempoolManager {
+func NewMempoolManager(basePath string, utxoStore *storage.PebbleStore, carrierStore *storage.PebbleStore, chainCfg *chaincfg.Params, zmqAddress []string) *MempoolManager {
 	log.Printf("DEBUG: NewMempoolManager called with basePath=%s", basePath)
 
 	incomeDBPath := basePath + "/mempool_income"
@@ -81,6 +83,7 @@ func NewMempoolManager(basePath string, utxoStore *storage.PebbleStore, chainCfg
 
 	m := &MempoolManager{
 		utxoStore:       utxoStore,
+		carrierStore:    carrierStore,
 		MempoolIncomeDB: mempoolIncomeDB,
 		MempoolSpendDB:  mempoolSpendDB,
 		chainCfg:        chainCfg,
@@ -144,6 +147,11 @@ func (m *MempoolManager) HandleRawTransaction(topic string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("Failed to process transaction inputs: %w", err)
 	}
+
+	// 4. Mark inscription carriers while the tx is still unconfirmed — the
+	// exact window the 2026-10-28 incident exploited (reveal carriers spent
+	// as change before confirmation).
+	m.processCarriers(tx)
 
 	return nil
 }
@@ -229,6 +237,69 @@ func (m *MempoolManager) GetUtxoAddress(txHash string, index uint32) (string, er
 		return "", fmt.Errorf("No UTXOs found for transaction %s", txHash)
 	}
 	return address, nil
+}
+
+// GetUtxoAmount resolves an input's satoshi amount from the confirmed
+// utxoStore row or the mempool-owned row; -1 when unknown.
+func (m *MempoolManager) GetUtxoAmount(txHash string, index uint32) int64 {
+	row, err := m.utxoStore.Get([]byte(txHash))
+	if err != nil || len(row) == 0 {
+		row, err = m.utxoStore.Get([]byte(mempoolTxRowPrefix + txHash))
+		if err != nil || len(row) == 0 {
+			return -1
+		}
+	}
+	_, amount, ok := storage.ExtractUtxoRowEntry(row, int(index))
+	if !ok {
+		return -1
+	}
+	return amount
+}
+
+// processCarriers marks outputs that carry inscriptions. Records share the
+// confirmed carrier store keyed by outpoint; when the tx confirms, the
+// indexer recomputes and overwrites them. Records of evicted mempool txs
+// linger harmlessly: lookups only happen for listed UTXOs.
+func (m *MempoolManager) processCarriers(tx *wire.MsgTx) {
+	if m.carrierStore == nil || config.GlobalConfig.RPC.Chain != "btc" {
+		return
+	}
+	if IsCoinbaseTx(tx) {
+		return
+	}
+	reveals := inscription.ParseReveals(tx)
+	inputPoints := make([]string, len(tx.TxIn))
+	inputAmounts := make([]int64, len(tx.TxIn))
+	inputEntries := make([][]inscription.Entry, len(tx.TxIn))
+	foundCarriers := false
+	for idx, in := range tx.TxIn {
+		inputPoints[idx] = in.PreviousOutPoint.String()
+		if raw, err := m.carrierStore.Get([]byte(inputPoints[idx])); err == nil && len(raw) > 0 {
+			inputEntries[idx] = inscription.DecodeEntries(string(raw))
+			if len(inputEntries[idx]) > 0 {
+				foundCarriers = true
+			}
+		}
+		inputAmounts[idx] = m.GetUtxoAmount(in.PreviousOutPoint.Hash.String(), in.PreviousOutPoint.Index)
+	}
+	if len(reveals) == 0 && !foundCarriers {
+		return
+	}
+	txHash := tx.TxHash().String()
+	outputAmounts := make([]int64, len(tx.TxOut))
+	for idx, out := range tx.TxOut {
+		outputAmounts[idx] = out.Value
+	}
+	perOutput := inscription.ComputeOutputCarriers(txHash, reveals, inputEntries, inputAmounts, outputAmounts)
+	for idx, entries := range perOutput {
+		if len(entries) == 0 {
+			continue
+		}
+		key := txHash + ":" + strconv.Itoa(idx)
+		if err := m.carrierStore.Set([]byte(key), []byte(inscription.EncodeEntries(entries))); err != nil {
+			log.Printf("[Carrier] failed to store %s: %v", key, err)
+		}
+	}
 }
 
 // DeserializeTransaction deserializes byte array to transaction
@@ -438,6 +509,7 @@ func (m *MempoolManager) InitializeMempoolSync(bcClient interface{}) error {
 				m.mu.RUnlock()
 				continue
 			}
+			m.processCarriers(msgTx)
 			m.mu.RUnlock()
 		}
 

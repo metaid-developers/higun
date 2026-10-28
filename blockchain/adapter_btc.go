@@ -20,6 +20,7 @@ import (
 	"github.com/metaid/utxo_indexer/config"
 	"github.com/metaid/utxo_indexer/diagnostics"
 	"github.com/metaid/utxo_indexer/indexer"
+	"github.com/metaid/utxo_indexer/inscription"
 )
 
 // BTCAdapter BTC 链适配器
@@ -420,6 +421,7 @@ func (a *BTCAdapter) convertBTCTxToIndexerTx(tx *wire.MsgTx) *indexer.Transactio
 		ID:      tx.TxHash().String(),
 		Inputs:  inputs,
 		Outputs: outputs,
+		Reveals: inscription.ParseReveals(tx),
 	}
 }
 

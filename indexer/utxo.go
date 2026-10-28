@@ -16,6 +16,7 @@ import (
 	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/config"
 	"github.com/metaid/utxo_indexer/diagnostics"
+	"github.com/metaid/utxo_indexer/inscription"
 	"github.com/metaid/utxo_indexer/storage"
 	"github.com/metaid/utxo_indexer/syslogs"
 	"github.com/schollz/progressbar/v3"
@@ -40,6 +41,7 @@ type UTXOIndexer struct {
 	spendStore              *storage.PebbleStore
 	balanceStore            *storage.PebbleStore
 	rankStore               *storage.PebbleStore
+	carrierStore            *storage.PebbleStore
 	metaStore               *storage.MetaStore
 	bootstrapBalanceIndexFn func() error
 	mu                      sync.RWMutex
@@ -99,6 +101,12 @@ func NewUTXOIndexer(params config.IndexerParams, utxoStore, addressStore *storag
 func (i *UTXOIndexer) SetBalanceStores(balanceStore, rankStore *storage.PebbleStore) {
 	i.balanceStore = balanceStore
 	i.rankStore = rankStore
+}
+
+// SetCarrierStore enables inscription carrier tracking. When unset, no
+// carrier records are written or served.
+func (i *UTXOIndexer) SetCarrierStore(store *storage.PebbleStore) {
+	i.carrierStore = store
 }
 
 func (i *UTXOIndexer) SetConfirmedUTXOValidator(validator ConfirmedUTXOValidator, enabled bool, workers int) {
@@ -301,6 +309,9 @@ func (i *UTXOIndexer) IndexBlock(block *Block, allBlock *Block, updateHeight boo
 	SaveBlockFile("utxo", allBlock, true)
 	// After phase 1 is complete, some memory can be released
 	block.AddressIncome = nil
+	// Phase 1.5: record inscription carriers on this block's outputs, before
+	// any spend of the same block reads them for inheritance.
+	i.processCarriers(block)
 	//log.Println("==>i.processSpend")
 	// Phase 2: Process all inputs
 	tSpend := time.Now()
@@ -811,6 +822,133 @@ func parseMemUTXODetail(value string) (detail storage.UTXODetail, ok bool) {
 	}, true
 }
 
+// mempoolRowPrefix mirrors the mempool package's mempoolTxRowPrefix; the
+// indexer cannot import mempool (it would cycle through blockchain).
+const mempoolRowPrefix = "mem:"
+
+const zeroTxid = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// processCarriers records which outputs of the block carry inscriptions. It
+// runs between the income and spend phases so chained reveals inside one
+// block resolve in order. Records are keyed by outpoint and are never deleted
+// on spend: spent outpoints simply stop being listed, and a reorg that
+// resurrects a spent outpoint finds its record intact. DoDelete removes the
+// records of rolled-back blocks. Only the BTC chain produces reveals, so
+// other chains skip the phase entirely.
+func (i *UTXOIndexer) processCarriers(block *Block) {
+	if i.carrierStore == nil || config.GlobalConfig == nil || config.GlobalConfig.RPC.Chain != "btc" {
+		return
+	}
+	for _, tx := range block.Transactions {
+		if len(tx.Inputs) > 0 && strings.HasPrefix(tx.Inputs[0].TxPoint, zeroTxid+":") {
+			continue // coinbase: no meaningful carrier lineage
+		}
+		inputPoints := make([]string, len(tx.Inputs))
+		for idx, in := range tx.Inputs {
+			inputPoints[idx] = in.TxPoint
+		}
+		inputEntries := i.loadCarrierEntries(inputPoints)
+		if len(tx.Reveals) == 0 && inputEntries == nil {
+			continue
+		}
+		inputAmounts := i.resolveInputAmounts(tx)
+		outputAmounts := make([]int64, len(tx.Outputs))
+		for idx, out := range tx.Outputs {
+			amount, err := strconv.ParseInt(out.Amount, 10, 64)
+			if err != nil {
+				amount = -1
+			}
+			outputAmounts[idx] = amount
+		}
+		perOutput := inscription.ComputeOutputCarriers(tx.ID, tx.Reveals, inputEntries, inputAmounts, outputAmounts)
+		for idx, entries := range perOutput {
+			if len(entries) == 0 {
+				continue
+			}
+			key := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(idx)}, ":")
+			if err := i.carrierStore.Set([]byte(key), []byte(inscription.EncodeEntries(entries))); err != nil {
+				log.Printf("[Carrier] failed to store %s: %v", key, err)
+			}
+		}
+	}
+}
+
+// loadCarrierEntries reads inscription entries for outpoints. Returns nil
+// when no outpoint carries anything, the common case.
+func (i *UTXOIndexer) loadCarrierEntries(points []string) [][]inscription.Entry {
+	var res [][]inscription.Entry
+	found := false
+	for _, p := range points {
+		entries := i.GetCarrierEntries([]string{p})[p]
+		res = append(res, entries)
+		if len(entries) > 0 {
+			found = true
+		}
+	}
+	if !found {
+		return nil
+	}
+	return res
+}
+
+func (i *UTXOIndexer) resolveInputAmounts(tx *Transaction) []int64 {
+	amounts := make([]int64, len(tx.Inputs))
+	for idx, in := range tx.Inputs {
+		amounts[idx] = -1
+		colon := strings.LastIndexByte(in.TxPoint, ':')
+		if colon <= 0 || colon == len(in.TxPoint)-1 {
+			continue
+		}
+		vout, err := strconv.Atoi(in.TxPoint[colon+1:])
+		if err != nil {
+			continue
+		}
+		if v, hit := i.memUTXO.Load(in.TxPoint); hit {
+			if detail, ok := parseMemUTXODetail(v.(string)); ok {
+				amounts[idx] = detail.Amount
+				continue
+			}
+		}
+		amounts[idx] = i.lookupRowAmount(in.TxPoint[:colon], vout)
+	}
+	return amounts
+}
+
+// lookupRowAmount resolves an input amount from the confirmed utxoStore row
+// or, for inputs still unconfirmed, from the mempool-owned row.
+func (i *UTXOIndexer) lookupRowAmount(txid string, vout int) int64 {
+	if row, err := i.utxoStore.Get([]byte(txid)); err == nil && len(row) > 0 {
+		if _, amount, ok := storage.ExtractUtxoRowEntry(row, vout); ok {
+			return amount
+		}
+	}
+	if row, err := i.utxoStore.Get([]byte(mempoolRowPrefix + txid)); err == nil && len(row) > 0 {
+		if _, amount, ok := storage.ExtractUtxoRowEntry(row, vout); ok {
+			return amount
+		}
+	}
+	return -1
+}
+
+// GetCarrierEntries returns inscription entries for the given outpoints,
+// keyed by outpoint; outpoints without records are absent from the result.
+func (i *UTXOIndexer) GetCarrierEntries(outpoints []string) map[string][]inscription.Entry {
+	res := make(map[string][]inscription.Entry, len(outpoints))
+	if i == nil || i.carrierStore == nil {
+		return res
+	}
+	for _, p := range outpoints {
+		raw, err := i.carrierStore.Get([]byte(p))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if entries := inscription.DecodeEntries(string(raw)); len(entries) > 0 {
+			res[p] = entries
+		}
+	}
+	return res
+}
+
 func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr string, balanceDeltas map[string]confirmedBalanceDelta, reindex bool) (cnt int, err error) {
 	workers = config.GlobalConfig.Workers
 	batchSize = config.GlobalConfig.BatchSize
@@ -1061,6 +1199,10 @@ type Transaction struct {
 	NodeID  string
 	Inputs  []*Input
 	Outputs []*Output
+	// Reveals lists inscription envelopes found in this tx's witness (BTC
+	// only, filled by the BTC adapter); nil for other chains and envelope-free
+	// transactions.
+	Reveals []inscription.Reveal
 }
 type Income struct {
 	TxID  string

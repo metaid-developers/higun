@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/metaid/utxo_indexer/common"
+	"github.com/metaid/utxo_indexer/inscription"
 	"github.com/metaid/utxo_indexer/storage"
 )
 
@@ -361,6 +362,7 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 		}
 		result = append(result, utxo)
 	}
+	i.decorateUTXOs(result)
 	// Clean up memory
 	mempoolCheckTxMap = nil
 	spendMap = nil
@@ -475,6 +477,31 @@ type UTXO struct {
 	Index     string `json:"index"`
 	Amount    uint64 `json:"amount"`
 	IsMempool bool   `json:"is_mempool"`
+	// Inscription carrier marking; camelCase mirrors the consumer proto's
+	// inscriptionIds/inscriptionTypes fields.
+	InscriptionIds       []string `json:"inscriptionIds,omitempty"`
+	InscriptionTypes     []string `json:"inscriptionTypes,omitempty"`
+	IsInscriptionCarrier bool     `json:"isInscriptionCarrier,omitempty"`
+}
+
+// decorateUTXOs attaches inscription carrier fields to UTXOs in place.
+func (i *UTXOIndexer) decorateUTXOs(utxos []UTXO) {
+	if len(utxos) == 0 || i.carrierStore == nil {
+		return
+	}
+	outpoints := make([]string, 0, len(utxos))
+	for _, u := range utxos {
+		outpoints = append(outpoints, u.TxID+":"+u.Index)
+	}
+	carriers := i.GetCarrierEntries(outpoints)
+	for idx := range utxos {
+		entries := carriers[utxos[idx].TxID+":"+utxos[idx].Index]
+		if len(entries) == 0 {
+			continue
+		}
+		utxos[idx].InscriptionIds, utxos[idx].InscriptionTypes = inscription.EntriesToFields(entries)
+		utxos[idx].IsInscriptionCarrier = true
+	}
 }
 
 func (i *UTXOIndexer) GetDbUtxoByTx(tx string) ([]byte, error) {
@@ -493,7 +520,29 @@ func (i *UTXOIndexer) GetMempoolUTXOs(address string) (mempoolIncomeList []commo
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed to get mempool UTXO: %w", err)
 	}
+	i.decorateMempoolUTXOs(mempoolIncomeList)
 	return
+}
+
+// decorateMempoolUTXOs attaches inscription carrier fields to mempool UTXOs
+// (Utxo.TxID already holds the full "txid:vout" outpoint).
+func (i *UTXOIndexer) decorateMempoolUTXOs(utxos []common.Utxo) {
+	if len(utxos) == 0 || i.carrierStore == nil {
+		return
+	}
+	outpoints := make([]string, 0, len(utxos))
+	for _, u := range utxos {
+		outpoints = append(outpoints, u.TxID)
+	}
+	carriers := i.GetCarrierEntries(outpoints)
+	for idx := range utxos {
+		entries := carriers[utxos[idx].TxID]
+		if len(entries) == 0 {
+			continue
+		}
+		utxos[idx].InscriptionIds, utxos[idx].InscriptionTypes = inscription.EntriesToFields(entries)
+		utxos[idx].IsInscriptionCarrier = true
+	}
 }
 
 // GetAddressBalance gets the balance of an address

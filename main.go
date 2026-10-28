@@ -57,11 +57,11 @@ func main() {
 	if cfg.BlockInfoIndexer {
 		startBlockIndexer(cfg)
 	}
-	utxoStore, addressStore, spendStore, balanceStore, rankStore, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
-	defer closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, bcClient, metaStore, mempoolMgr)
+	defer closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, bcClient, metaStore, mempoolMgr)
 	// Verify last indexed height
 	lastHeight, err := metaStore.Get([]byte("last_indexed_height"))
 	if err == nil {
@@ -104,6 +104,7 @@ func main() {
 
 	idx := indexer.NewUTXOIndexer(params, utxoStore, addressStore, metaStore, spendStore)
 	idx.SetBalanceStores(balanceStore, rankStore)
+	idx.SetCarrierStore(carrierStore)
 
 	// Set blockchain client for cache warmup
 	if bcClient != nil {
@@ -286,13 +287,13 @@ func hasConfiguredZMQAddresses(addresses []string) bool {
 	return len(configuredZMQAddresses(addresses)) > 0
 }
 
-func newMempoolManagerIfConfigured(cfg *config.Config, utxoStore *storage.PebbleStore, chainCfg *chaincfg.Params) *mempool.MempoolManager {
+func newMempoolManagerIfConfigured(cfg *config.Config, utxoStore *storage.PebbleStore, carrierStore *storage.PebbleStore, chainCfg *chaincfg.Params) *mempool.MempoolManager {
 	addresses := configuredZMQAddresses(cfg.ZMQAddress)
 	if len(addresses) == 0 {
 		log.Printf("Mempool disabled: no zmq_address configured")
 		return nil
 	}
-	return newMempoolManagerFn(cfg.DataDir, utxoStore, chainCfg, addresses)
+	return newMempoolManagerFn(cfg.DataDir, utxoStore, carrierStore, chainCfg, addresses)
 }
 
 func initConfig() (cfg *config.Config, params config.IndexerParams) {
@@ -339,7 +340,7 @@ func startBlockIndexer(cfg *config.Config) {
 	go blockindexer.SaveBlockInfoData()
 	fmt.Println("blockindexer.IndexerInit success")
 }
-func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
+func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, carrierStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
 	common.InitBytePool(params.BytePoolSizeKB)
 	log.Println("common.InitBytePool success")
 	storage.DbInit(params)
@@ -375,6 +376,21 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	}
 	log.Println("storage.NewPebbleStore rankStore success")
 
+	// Inscription carrier store: outpoint -> inscription entries. Low volume
+	// (only carrier outputs), so it opens with a small dedicated budget
+	// instead of drawing from the main-store memory split.
+	carrierStore, err = storage.NewPebbleStoreWithOptions(params, cfg.DataDir, storage.StoreTypeCarrier, cfg.ShardCount, storage.PebbleOpenOptions{
+		CacheSizeBytes:              8 << 20,
+		MemTableSizeBytes:           16 << 20,
+		MemTableStopWritesThreshold: 2,
+		MaxConcurrentCompactions:    1,
+		MaxOpenFiles:                1000,
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize carrier storage: %v", err)
+	}
+	log.Println("storage.NewPebbleStore carrierStore success")
+
 	// 使用适配器架构创建区块链客户端
 	// Create blockchain client using adapter architecture
 	log.Printf("Initializing blockchain adapter: chain=%s", cfg.Chain)
@@ -401,7 +417,7 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	// Create mempool manager, but don't start
 	log.Printf("Initializing mempool manager, ZMQ address: %s, network: %s", cfg.ZMQAddress, cfg.Network)
 	log.Printf("DEBUG: About to call NewMempoolManager with DataDir=%s", cfg.DataDir)
-	mempoolMgr = newMempoolManagerIfConfigured(cfg, utxoStore, chainCfg)
+	mempoolMgr = newMempoolManagerIfConfigured(cfg, utxoStore, carrierStore, chainCfg)
 	log.Printf("DEBUG: NewMempoolManager returned, mempoolMgr is nil: %v", mempoolMgr == nil)
 	if mempoolMgr == nil {
 		if hasConfiguredZMQAddresses(cfg.ZMQAddress) {
@@ -413,7 +429,7 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	}
 	return
 }
-func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager) {
+func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager) {
 	if mempoolMgr != nil {
 		log.Println("Close mempoolMgr")
 		mempoolMgr.Stop()
@@ -437,6 +453,10 @@ func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore *stora
 	if rankStore != nil {
 		log.Println("Close rankStore")
 		rankStore.Close()
+	}
+	if carrierStore != nil {
+		log.Println("Close carrierStore")
+		carrierStore.Close()
 	}
 	if bcClient != nil {
 		log.Println("Close bcClient")
