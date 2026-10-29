@@ -791,6 +791,24 @@ func (s *SimpleDB) GetAllKeyValues() (map[string]string, error) {
 	return keyValues, nil
 }
 
+// IterateKeyValues streams every key/value pair through fn without building a
+// whole-store map, so callers scanning large databases (mempool reconciliation)
+// only keep what they actually need. Return an error from fn to stop early.
+func (s *SimpleDB) IterateKeyValues(fn func(key []byte, value []byte) error) error {
+	iter, err := s.db.NewIter(&pebble.IterOptions{})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := fn(iter.Key(), iter.Value()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetByNftUTXO queries NFT addresses associated with UTXO ID
 // key: outpoint+address value: CodeHash@Genesis@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
 func (s *SimpleDB) GetByNftUTXO(utxoID string) (address string, codeHash string, genesis string, tokenIndex string, value string, tokenSupply string, metaTxId string, metaOutputIndex string, index string, err error) {

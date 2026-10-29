@@ -180,6 +180,7 @@ func (s *Server) StartMempoolCore() error {
 		cleanerFn = s.startMempoolCleaner
 	}
 	go cleanerFn()
+	go s.startMempoolReconciler()
 
 	// Initialize mempool data (load existing mempool transactions)
 	go func() {
@@ -229,6 +230,31 @@ func (s *Server) startMempoolCleaner() {
 	}
 }
 
+// startMempoolReconciler periodically drops mempool ledger entries whose
+// transactions the node no longer holds. Block processing and CleanByHeight
+// only retire entries on confirmation; evictions produce no event, so entries
+// for evicted transactions would otherwise sit on address ledgers forever and
+// drag /balance away from reality (stuck negative unconfirmed balance).
+func (s *Server) startMempoolReconciler() {
+	reconcileInterval := 10 * time.Minute
+	staleAfter := time.Hour
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-time.After(reconcileInterval):
+			removed, err := s.mempoolMgr.ReconcileStaleEntries(s.bcClient, staleAfter)
+			if err != nil {
+				log.Printf("Mempool stale-entry reconciliation failed: %v", err)
+				continue
+			}
+			if removed > 0 {
+				log.Printf("Mempool reconciler removed %d stale entries", removed)
+			}
+		}
+	}
+}
+
 // restartMempoolCore rebuilds the mempool as a clean restart: stop the old
 // ZMQ clients, wipe and rebuild mempool_income/mempool_spend, start ZMQ
 // listening again and re-ingest the node's current mempool. Unlike
@@ -269,6 +295,7 @@ func (s *Server) restartMempoolCore() error {
 			cleanerFn = s.startMempoolCleaner
 		}
 		go cleanerFn()
+		go s.startMempoolReconciler()
 	}
 
 	// Re-ingest the node's current mempool synchronously, so the API only

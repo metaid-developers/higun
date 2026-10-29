@@ -368,6 +368,133 @@ func (m *MempoolManager) CleanByHeight(height int, bcClient interface{}) error {
 	return m.ProcessNewBlockTxs(incomeUtxoList, spendTxList)
 }
 
+// mempoolRecordTime extracts the trailing "_<unixTime>" field shared by all
+// mempool ledger keys ("income: <address>_<txid>:<vout>_<unixTime>", spend:
+// "<address>_<prevTxid>:<vout>_<unixTime>").
+func mempoolRecordTime(key string) (ts int64, ok bool) {
+	idx := strings.LastIndex(key, "_")
+	if idx < 0 {
+		return 0, false
+	}
+	ts, err := strconv.ParseInt(key[idx+1:], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
+}
+
+// parseMempoolIncomeKey splits an income ledger key into the creating txid and
+// the record time.
+func parseMempoolIncomeKey(key string) (txid string, ts int64, ok bool) {
+	last := strings.LastIndex(key, "_")
+	if last < 0 {
+		return "", 0, false
+	}
+	first := strings.Index(key, "_")
+	if first < 0 || first == last {
+		return "", 0, false
+	}
+	point := key[first+1 : last]
+	colon := strings.Index(point, ":")
+	if colon <= 0 {
+		return "", 0, false
+	}
+	txid = point[:colon]
+	ts, ok = mempoolRecordTime(key)
+	if !ok {
+		return "", 0, false
+	}
+	return txid, ts, true
+}
+
+// parseMempoolSpendEntry splits a spend ledger entry. The key only embeds the
+// spent prevout txid; the txid that matters for liveness (the spending
+// transaction) is carried in the value.
+func parseMempoolSpendEntry(key, value string) (spendingTxid string, ts int64, ok bool) {
+	if value == "" {
+		return "", 0, false
+	}
+	ts, ok = mempoolRecordTime(key)
+	if !ok {
+		return "", 0, false
+	}
+	return value, ts, true
+}
+
+// ReconcileStaleEntries drops mempool ledger entries whose transactions no
+// longer exist in the node's mempool. The rawtx ZMQ feed only announces
+// entries; confirmations clean records through block processing, but
+// evictions are silent, so without this sweep an evicted transaction keeps
+// weighing on address balances forever (stuck negative
+// balance_satoshi - confirmed_balance in /balance).
+//
+// Entries younger than maxAge are never touched, and a failed mempool fetch
+// aborts the sweep without deleting anything. Confirmed transactions missing
+// from the node mempool are safe to drop here too: the confirmed side of the
+// ledger already accounts for them.
+func (m *MempoolManager) ReconcileStaleEntries(bcClient interface{}, maxAge time.Duration) (removed int, err error) {
+	client, ok := bcClient.(*blockchain.Client)
+	if !ok {
+		return 0, fmt.Errorf("Unsupported blockchain client type")
+	}
+
+	liveTxIDs, err := client.GetRawMempool()
+	if err != nil {
+		return 0, fmt.Errorf("Failed to get mempool transaction list: %w", err)
+	}
+	live := make(map[string]struct{}, len(liveTxIDs))
+	for _, txid := range liveTxIDs {
+		live[txid] = struct{}{}
+	}
+
+	cutoff := time.Now().Add(-maxAge).Unix()
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var incomeKeys, spendKeys []string
+	err = m.MempoolIncomeDB.IterateKeyValues(func(key, value []byte) error {
+		txid, ts, ok := parseMempoolIncomeKey(string(key))
+		if ok && ts <= cutoff {
+			if _, isLive := live[txid]; !isLive {
+				incomeKeys = append(incomeKeys, string(key))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	err = m.MempoolSpendDB.IterateKeyValues(func(key, value []byte) error {
+		spendingTxid, ts, ok := parseMempoolSpendEntry(string(key), string(value))
+		if ok && ts <= cutoff {
+			if _, isLive := live[spendingTxid]; !isLive {
+				spendKeys = append(spendKeys, string(key))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	if len(incomeKeys) > 0 {
+		if err = m.MempoolIncomeDB.BatchDeleteMempolRecord(incomeKeys); err != nil {
+			return 0, fmt.Errorf("Failed to delete stale mempool income records: %w", err)
+		}
+	}
+	if len(spendKeys) > 0 {
+		if err = m.MempoolSpendDB.BatchDeleteMempolRecord(spendKeys); err != nil {
+			return 0, fmt.Errorf("Failed to delete stale mempool spend records: %w", err)
+		}
+	}
+	removed = len(incomeKeys) + len(spendKeys)
+	if removed > 0 {
+		log.Printf("ReconcileStaleEntries removed %d stale income and %d stale spend records absent from the node mempool", len(incomeKeys), len(spendKeys))
+	}
+	return removed, nil
+}
+
 // InitializeMempool fetches and processes all current mempool transactions from the node at startup
 // This method runs asynchronously to avoid blocking the main program
 func (m *MempoolManager) InitializeMempool(bcClient interface{}) {
