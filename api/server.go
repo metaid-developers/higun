@@ -79,6 +79,9 @@ func (s *Server) setupRoutes() {
 	s.Router.GET("/mempool/rebuild", s.rebuildMempool)
 	// Reindex blocks API
 	s.Router.GET("/blocks/reindex", s.reindexBlocks)
+	// Inscription carrier backfill API
+	s.Router.GET("/carriers/backfill", s.startCarrierBackfill)
+	s.Router.GET("/carriers/backfill/status", s.carrierBackfillStatus)
 	// Rich list: addresses sorted by balance descending
 	s.Router.GET("/rich-list", s.getRichList)
 	s.Router.GET("/tx/:txid", s.getTxDetail)
@@ -889,6 +892,48 @@ func (s *Server) checkUtxo(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"code": 2000, "msg": "ok", "data": utxoInfoMap})
+}
+
+// startCarrierBackfill triggers the historical inscription carrier backfill
+// walk (GET, like the other ops endpoints). Optional params:
+//   - start: first height when no recorded progress exists (default 767430,
+//     the first ordinal inscription)
+//   - reset=true: clear recorded progress before starting
+func (s *Server) startCarrierBackfill(c *gin.Context) {
+	if parseBoolQuery(c.Query("reset")) {
+		if err := s.indexer.ResetCarrierBackfill(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+	}
+	startHeight, err := strconv.ParseInt(c.Query("start"), 10, 64)
+	if err != nil {
+		startHeight = 0 // resolveBackfillStart picks the default
+	}
+	started, err := s.indexer.StartCarrierBackfill(startHeight)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	running, progress, lastIndexed := s.indexer.CarrierBackfillStatus()
+	c.JSON(http.StatusOK, gin.H{
+		"success":     true,
+		"started":     started,
+		"running":     running,
+		"progress":    progress,
+		"lastIndexed": lastIndexed,
+	})
+}
+
+// carrierBackfillStatus reports backfill progress.
+func (s *Server) carrierBackfillStatus(c *gin.Context) {
+	running, progress, lastIndexed := s.indexer.CarrierBackfillStatus()
+	c.JSON(http.StatusOK, gin.H{
+		"success":     true,
+		"running":     running,
+		"progress":    progress,
+		"lastIndexed": lastIndexed,
+	})
 }
 
 func (s *Server) isConfirmedOutPointUnspent(outPoint string, address string, amount int64) (bool, error) {
