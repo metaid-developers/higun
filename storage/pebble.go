@@ -150,6 +150,10 @@ func (m *MetaStore) Set(key, value []byte) error {
 	return m.db.Set(key, value, pebble.Sync)
 }
 
+func (m *MetaStore) Delete(key []byte) error {
+	return m.db.Delete(key, pebble.Sync)
+}
+
 func (m *MetaStore) BulkSet(entries map[string]string) error {
 	if m == nil || m.db == nil || len(entries) == 0 {
 		return nil
