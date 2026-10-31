@@ -110,6 +110,35 @@ func (idx *UTXOIndexer) DoDelete(block *Block) error {
 			return fmt.Errorf("batch delete failed: %w", err)
 		}
 	}
+	// Inscription carrier records exist only for outputs created by this
+	// block; drop them so a replacement block re-derives them. Records of
+	// outpoints this block merely spent must survive: after rollback those
+	// UTXOs are live again.
+	if idx.carrierStore != nil && len(block.UtxoData) > 0 {
+		carrierKeys := make([]string, 0, batchSize)
+		for txid, rows := range block.UtxoData {
+			for _, row := range rows {
+				parts := strings.Split(row, "@")
+				if len(parts) < 4 {
+					continue
+				}
+				if vout, err := strconv.Atoi(parts[3]); err == nil {
+					carrierKeys = append(carrierKeys, txid+":"+strconv.Itoa(vout))
+				}
+			}
+			if len(carrierKeys) >= batchSize {
+				if err := idx.carrierStore.BatchDelete(carrierKeys); err != nil {
+					return fmt.Errorf("carrier batch delete failed: %w", err)
+				}
+				carrierKeys = carrierKeys[:0]
+			}
+		}
+		if len(carrierKeys) > 0 {
+			if err := idx.carrierStore.BatchDelete(carrierKeys); err != nil {
+				return fmt.Errorf("carrier batch delete failed: %w", err)
+			}
+		}
+	}
 	//fmt.Println("--------Income Data-------")
 	incomes := make(map[string][]string, batchSize)
 	for k, v := range block.IncomeData {

@@ -39,6 +39,10 @@ type coreUTXOItem struct {
 	Amount    uint64 `json:"amount"`
 	IsMempool bool   `json:"is_mempool"`
 	Height    *int64 `json:"height,omitempty"`
+	// Inscription carrier marking from the core indexer.
+	InscriptionIds       []string `json:"inscriptionIds,omitempty"`
+	InscriptionTypes     []string `json:"inscriptionTypes,omitempty"`
+	IsInscriptionCarrier bool     `json:"isInscriptionCarrier,omitempty"`
 }
 
 type coreBroadcastResponse struct {
@@ -172,6 +176,10 @@ func (c *CoreClient) FetchUTXOs(ctx context.Context, chain Chain, address string
 			Confirmed: !item.IsMempool,
 			Mempool:   item.IsMempool,
 			Height:    height,
+
+			InscriptionIds:       item.InscriptionIds,
+			InscriptionTypes:     item.InscriptionTypes,
+			IsInscriptionCarrier: item.IsInscriptionCarrier,
 		})
 	}
 	return out, nil

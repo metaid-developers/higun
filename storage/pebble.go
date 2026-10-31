@@ -78,6 +78,7 @@ const (
 	DBDirUnCheckNftIncome              = "uncheck_nft_income"
 	DBDirUsedNFTIncome                 = "used_nft_income"
 	DBDirInvalidNftOutpoint            = "invalid_nft_outpoint"
+	DBDirCarrier                       = "carrier"
 )
 
 var (
@@ -233,6 +234,9 @@ const (
 	StoreTypeContractNFTOwnersIncomeValid
 	StoreTypeContractNFTOwnersIncome
 	StoreTypeContractNFTOwnersSpend
+
+	// Inscription carrier store: outpoint -> inscription entries.
+	StoreTypeCarrier
 )
 
 func (t StoreType) String() string {
@@ -249,6 +253,8 @@ func (t StoreType) String() string {
 		return DBDirAddressBalance
 	case StoreTypeBalanceRank:
 		return DBDirBalanceRank
+	case StoreTypeCarrier:
+		return DBDirCarrier
 	default:
 		return fmt.Sprintf("store_type_%d", int(t))
 	}
@@ -450,6 +456,8 @@ func NewPebbleStoreWithOptions(params config.IndexerParams, dataDir string, stor
 			dbPath = filepath.Join(dataDir, DBDirUsedNFTIncome, fmt.Sprintf("shard_%d", i))
 		case StoreTypeInvalidNftOutpoint:
 			dbPath = filepath.Join(dataDir, DBDirInvalidNftOutpoint, fmt.Sprintf("shard_%d", i))
+		case StoreTypeCarrier:
+			dbPath = filepath.Join(dataDir, DBDirCarrier, fmt.Sprintf("shard_%d", i))
 		}
 		// Create parent directories if needed
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
@@ -2221,6 +2229,16 @@ func ExtractAddressFromUtxoRow(value []byte, index int) (string, bool) {
 		return "", false
 	}
 	return entry.address, true
+}
+
+// ExtractUtxoRowEntry resolves the owner address and amount of outpoint index
+// in a raw utxoStore row value, matching explicit vout fields when present.
+func ExtractUtxoRowEntry(value []byte, index int) (address string, amount int64, ok bool) {
+	entry, ok := resolveUtxoRowEntry(value, index)
+	if !ok {
+		return "", 0, false
+	}
+	return entry.address, entry.amount, true
 }
 
 func getAddressByStrSafe(key string, valueBytes []byte, colonIdx int) (string, error) {

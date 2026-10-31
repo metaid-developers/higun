@@ -76,12 +76,16 @@ func NewMetaletUTXOResponse(chain Chain, utxos []WalletUTXO) Envelope {
 	_ = chain
 	items := make([]metaletUTXOItem, 0, len(utxos))
 	for _, utxo := range utxos {
+		inscriptions := []any{}
+		for _, id := range utxo.InscriptionIds {
+			inscriptions = append(inscriptions, id)
+		}
 		items = append(items, metaletUTXOItem{
 			TxID:         utxo.TxID,
 			Vout:         utxo.Vout,
 			Satoshi:      utxo.Satoshi,
 			Confirmed:    utxo.Confirmed,
-			Inscriptions: []any{},
+			Inscriptions: inscriptions,
 		})
 	}
 	return Success(items)

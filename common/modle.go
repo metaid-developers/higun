@@ -4,6 +4,11 @@ type Utxo struct {
 	TxID    string
 	Address string
 	Amount  string
+	// Inscription carrier marking; camelCase mirrors the consumer proto's
+	// inscriptionIds/inscriptionTypes fields.
+	InscriptionIds       []string `json:"inscriptionIds,omitempty"`
+	InscriptionTypes     []string `json:"inscriptionTypes,omitempty"`
+	IsInscriptionCarrier bool     `json:"isInscriptionCarrier,omitempty"`
 }
 
 type FtUtxo struct {
@@ -102,4 +107,8 @@ type UtxoInfo struct {
 	Address     string        `json:"address"`     // 地址
 	SpendStatus string        `json:"spendStatus"` // 花费状态：unspent或spend
 	SpendInfo   UtxoSpendInfo `json:"spendInfo"`   // 花费信息
+	// 铭文载体标记；camelCase 对齐消费端 proto 的 inscriptionIds/inscriptionTypes 字段
+	InscriptionIds       []string `json:"inscriptionIds,omitempty"`
+	InscriptionTypes     []string `json:"inscriptionTypes,omitempty"`
+	IsInscriptionCarrier bool     `json:"isInscriptionCarrier,omitempty"`
 }

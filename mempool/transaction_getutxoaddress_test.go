@@ -21,7 +21,7 @@ func TestGetUtxoAddressPrefersConfirmedRowAndMemFallback(t *testing.T) {
 	}
 	defer utxoStore.Close()
 
-	m := NewMempoolManager(t.TempDir(), utxoStore, nil, []string{"tcp://127.0.0.1:28332"})
+	m := NewMempoolManager(t.TempDir(), utxoStore, nil, nil, []string{"tcp://127.0.0.1:28332"})
 	defer m.Stop()
 
 	// Mixed confirmed row (mempool-era prefix + vout-carrying entries).

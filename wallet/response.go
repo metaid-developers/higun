@@ -42,6 +42,10 @@ type StandardUTXOItem struct {
 	Confirmed bool   `json:"confirmed"`
 	Mempool   bool   `json:"mempool"`
 	Height    *int64 `json:"height,omitempty"`
+	// Inscription carrier marking.
+	InscriptionIds       []string `json:"inscriptionIds,omitempty"`
+	InscriptionTypes     []string `json:"inscriptionTypes,omitempty"`
+	IsInscriptionCarrier bool     `json:"isInscriptionCarrier,omitempty"`
 }
 
 type StandardFeeRateData struct {
@@ -262,6 +266,10 @@ func NewStandardUTXOResponse(chain Chain, address string, confirmedOnly bool, so
 			Confirmed: utxo.Confirmed,
 			Mempool:   utxo.Mempool,
 			Height:    utxo.Height,
+
+			InscriptionIds:       utxo.InscriptionIds,
+			InscriptionTypes:     utxo.InscriptionTypes,
+			IsInscriptionCarrier: utxo.IsInscriptionCarrier,
 		})
 	}
 	return Success(StandardUTXOData{

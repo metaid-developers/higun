@@ -13,7 +13,7 @@ func TestRebuildMempoolStopsOldClientsAndWipesDBs(t *testing.T) {
 	config.GlobalConfig = &config.Config{ZMQAddress: []string{"tcp://127.0.0.1:28333"}}
 	defer func() { config.GlobalConfig = oldConfig }()
 
-	m := NewMempoolManager(t.TempDir(), nil, nil, []string{"tcp://127.0.0.1:28332"})
+	m := NewMempoolManager(t.TempDir(), nil, nil, nil, []string{"tcp://127.0.0.1:28332"})
 	if m == nil {
 		t.Fatal("failed to create mempool manager")
 	}
@@ -70,7 +70,7 @@ func TestRestartMempoolRebuildsMempoolData(t *testing.T) {
 	config.GlobalConfig = &config.Config{ZMQAddress: []string{"tcp://127.0.0.1:28333"}}
 	defer func() { config.GlobalConfig = oldConfig }()
 
-	m := NewMempoolManager(t.TempDir(), nil, nil, []string{"tcp://127.0.0.1:28332"})
+	m := NewMempoolManager(t.TempDir(), nil, nil, nil, []string{"tcp://127.0.0.1:28332"})
 	if m == nil {
 		t.Fatal("failed to create mempool manager")
 	}

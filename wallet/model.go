@@ -122,6 +122,11 @@ type WalletUTXO struct {
 	Confirmed bool
 	Mempool   bool
 	Height    *int64
+
+	// Inscription carrier marking from the core indexer.
+	InscriptionIds       []string
+	InscriptionTypes     []string
+	IsInscriptionCarrier bool
 }
 
 func (u WalletUTXO) Outpoint() string {

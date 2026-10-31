@@ -49,6 +49,17 @@ POST /utxo/check
 | address | string | 地址 |
 | spendStatus | string | 花费状态：unspent（未花费）或 spend（已花费） |
 | spendInfo | UtxoSpendInfo | 花费信息 |
+| inscriptionIds | []string | 该 UTXO 携带的铭文 id 列表（ordinal 风格 `"<txid>i<input>"`），无铭文时缺省 |
+| inscriptionTypes | []string | 铭文类型列表，与 inscriptionIds 一一对应：`ordinal`（ord 信封）/ `metaid-pin`（MetaID 协议）/ `mrc20-carrier`（MRC20 转账/铸造载体） |
+| isInscriptionCarrier | bool | 是否铭文载体，等价于 inscriptionIds 非空 |
+
+### 铭文载体标记说明
+
+- 标记在交易进入 mempool 时即生效（如 MRC20 transfer 的 reveal 输出广播后几秒内即带标记，`txConfirm=false`），确认后标记保持。
+- 铭文被转移时，标记跟随聪（sat）位置：花费载体后，新 outpoint 继承标记；载体被合并花费时标记落到承接该聪的输出。
+- 输入金额信息不全时退化为启发式：≤546 聪的输出继承载体标记（此时 satOffset 为 -1）。
+- 该标记仅覆盖部署后索引到的交易；历史已存在的铭文载体（部署前的确认 UTXO）不带标记。
+- 仅 BTC 链生效；MVC/DOGE 的 UTXO 恒不带标记。
 
 ### UtxoSpendInfo 结构
 
@@ -118,7 +129,10 @@ POST /utxo/check
         "date": 0,
         "where": "",
         "address": ""
-      }
+      },
+      "inscriptionIds": ["xyz789abc012...i0"],
+      "inscriptionTypes": ["mrc20-carrier"],
+      "isInscriptionCarrier": true
     }
   }
 }

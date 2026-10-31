@@ -359,7 +359,7 @@ func TestNewMempoolManagerIfConfiguredSkipsWhenZMQDisabled(t *testing.T) {
 	})
 
 	constructorCalled := false
-	newMempoolManagerFn = func(_ string, _ *storage.PebbleStore, _ *chaincfg.Params, _ []string) *mempool.MempoolManager {
+	newMempoolManagerFn = func(_ string, _ *storage.PebbleStore, _ *storage.PebbleStore, _ *chaincfg.Params, _ []string) *mempool.MempoolManager {
 		constructorCalled = true
 		return &mempool.MempoolManager{}
 	}
@@ -369,7 +369,7 @@ func TestNewMempoolManagerIfConfiguredSkipsWhenZMQDisabled(t *testing.T) {
 		ZMQAddress: []string{"", "   "},
 	}
 
-	manager := newMempoolManagerIfConfigured(cfg, nil, nil)
+	manager := newMempoolManagerIfConfigured(cfg, nil, nil, nil)
 	if manager != nil {
 		t.Fatal("expected nil mempool manager when zmq_address is disabled")
 	}
@@ -385,7 +385,7 @@ func TestNewMempoolManagerIfConfiguredBuildsWhenZMQConfigured(t *testing.T) {
 	})
 
 	called := false
-	newMempoolManagerFn = func(basePath string, store *storage.PebbleStore, chainCfg *chaincfg.Params, addrs []string) *mempool.MempoolManager {
+	newMempoolManagerFn = func(basePath string, store *storage.PebbleStore, carrierStore *storage.PebbleStore, chainCfg *chaincfg.Params, addrs []string) *mempool.MempoolManager {
 		called = true
 		if basePath == "" {
 			t.Fatal("expected basePath to be passed to mempool constructor")
@@ -401,7 +401,7 @@ func TestNewMempoolManagerIfConfiguredBuildsWhenZMQConfigured(t *testing.T) {
 		ZMQAddress: []string{"tcp://127.0.0.1:28332"},
 	}
 
-	manager := newMempoolManagerIfConfigured(cfg, nil, nil)
+	manager := newMempoolManagerIfConfigured(cfg, nil, nil, nil)
 	if manager == nil {
 		t.Fatal("expected mempool manager when zmq_address is configured")
 	}
