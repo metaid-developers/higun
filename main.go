@@ -111,6 +111,7 @@ func main() {
 		wrapper := &blockchainClientWrapper{Client: bcClient}
 		idx.SetBlockchainClient(wrapper)
 		idx.SetConfirmedUTXOValidator(bcClient, cfg.UTXOValidationEnabled, cfg.UTXOValidationConcurrency)
+		idx.SetConfirmedSpendNodeResolver(bcClient)
 	}
 
 	// Set mempool manager so indexer can query mempool UTXOs
