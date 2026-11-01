@@ -29,6 +29,7 @@ type MempoolManager struct {
 	MempoolIncomeDB *storage.SimpleDB    // Mempool income database
 	MempoolSpendDB  *storage.SimpleDB    // Mempool spend database
 	chainCfg        *chaincfg.Params
+	chainClient     *blockchain.Client // Node client for read-only address fallbacks
 	zmqClient       []*ZMQClient
 	basePath        string // Data directory base path
 }
@@ -215,7 +216,15 @@ func (m *MempoolManager) processInputs(tx *wire.MsgTx, timeStr string) error {
 		//find address
 		address, err := m.GetUtxoAddress(prevTxHash, in.PreviousOutPoint.Index)
 		if err != nil {
-			continue
+			// Local rows can miss the parent (row loss, drifted vout
+			// entries, ZMQ reordering). Resolve read-only from the node so
+			// the spend still lands in the ledger instead of silently
+			// dropping and inflating balance_satoshi later.
+			address, err = m.resolveAddressFromNode(prevTxHash, in.PreviousOutPoint.Index)
+			if err != nil {
+				log.Printf("Failed to resolve mempool spend address for %s:%d: %v", prevTxHash, in.PreviousOutPoint.Index, err)
+				continue
+			}
 		}
 		spentUtxoID := address + "_" + prevTxHash + ":" + prevOutputIndex + "_" + timeStr
 		// Store spent UTXO ID to mempool spend database
@@ -237,6 +246,30 @@ func (m *MempoolManager) GetUtxoAddress(txHash string, index uint32) (string, er
 		return "", fmt.Errorf("No UTXOs found for transaction %s", txHash)
 	}
 	return address, nil
+}
+
+// SetChainClient wires the node client used by resolveAddressFromNode when
+// the local confirmed/mempool rows cannot resolve an input's address.
+func (m *MempoolManager) SetChainClient(client *blockchain.Client) {
+	m.chainClient = client
+}
+
+// resolveAddressFromNode resolves an outpoint's address via a read-only node
+// RPC. It never writes rows: confirmed rows are owned by the indexer, and
+// ZMQ-side writes to them misattribute later spends (2026-10 incident).
+func (m *MempoolManager) resolveAddressFromNode(txHash string, index uint32) (string, error) {
+	if m.chainClient == nil {
+		return "", fmt.Errorf("no chain client configured")
+	}
+	tx, err := m.chainClient.GetRawTransaction(txHash)
+	if err != nil {
+		return "", err
+	}
+	msgTx := tx.MsgTx()
+	if uint32(len(msgTx.TxOut)) <= index {
+		return "", fmt.Errorf("output index %d out of range for %s (%d outputs)", index, txHash, len(msgTx.TxOut))
+	}
+	return blockchain.GetAddressFromScript("", msgTx.TxOut[index].PkScript, m.chainCfg, config.GlobalConfig.RPC.Chain), nil
 }
 
 // GetUtxoAmount resolves an input's satoshi amount from the confirmed
