@@ -26,8 +26,9 @@ const carrierBackfillProgressEvery int64 = 10
 // cannot starve live indexing: the full-speed run pinned the 2-core
 // production host at ~200% CPU and pushed the runtime against its Go memory
 // limit, falling ~60 blocks behind the chain before being paused
-// (2026-11-01). Tests zero it via this var.
-var carrierBackfillPause = 5 * time.Second
+// (2026-11-01). With the bloom gate and batched writes the per-block cost is
+// small, so 2s keeps the walk around a quarter of the box. Tests zero it.
+var carrierBackfillPause = 2 * time.Second
 
 // carrierBackfillRunning is 1 while a backfill walk is in flight; CAS keeps
 // it single-owner, mirroring richListRefreshing.
