@@ -53,6 +53,10 @@ func TestProcessCarriersMarksUnconfirmedReveal(t *testing.T) {
 	if err := carrierStore.Set([]byte(commitKey+":0"), []byte(inscription.EncodeEntries([]inscription.Entry{commitEntry}))); err != nil {
 		t.Fatalf("seed commit carrier: %v", err)
 	}
+	gate := storage.NewBloomGate()
+	if err := gate.BuildFrom(carrierStore); err != nil {
+		t.Fatalf("build gate: %v", err)
+	}
 
 	tx := wire.NewMsgTx(2)
 	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: commitHash, Index: 0}})
@@ -61,7 +65,7 @@ func TestProcessCarriersMarksUnconfirmedReveal(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(546, []byte{0x76, 0xa9, 0x14}))
 	tx.TxIn[1].Witness = wire.TxWitness{[]byte("dummy stack item"), buildMetaIDMRC20RevealScript(t)}
 
-	m := &MempoolManager{utxoStore: utxoStore, carrierStore: carrierStore}
+	m := &MempoolManager{utxoStore: utxoStore, carrierStore: carrierStore, carrierGate: gate}
 	m.processCarriers(tx)
 
 	txid := tx.TxHash().String()

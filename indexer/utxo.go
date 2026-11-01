@@ -42,6 +42,7 @@ type UTXOIndexer struct {
 	balanceStore            *storage.PebbleStore
 	rankStore               *storage.PebbleStore
 	carrierStore            *storage.PebbleStore
+	carrierGate             *storage.BloomGate
 	metaStore               *storage.MetaStore
 	bootstrapBalanceIndexFn func() error
 	mu                      sync.RWMutex
@@ -111,6 +112,12 @@ func (i *UTXOIndexer) SetBalanceStores(balanceStore, rankStore *storage.PebbleSt
 // carrier records are written or served.
 func (i *UTXOIndexer) SetCarrierStore(store *storage.PebbleStore) {
 	i.carrierStore = store
+}
+
+// SetCarrierGate attaches the in-memory bloom gate over the carrier store;
+// nil keeps every lookup falling through to the store.
+func (i *UTXOIndexer) SetCarrierGate(gate *storage.BloomGate) {
+	i.carrierGate = gate
 }
 
 func (i *UTXOIndexer) SetConfirmedUTXOValidator(validator ConfirmedUTXOValidator, enabled bool, workers int) {
@@ -872,6 +879,8 @@ func (i *UTXOIndexer) processCarriers(block *Block) {
 			key := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(idx)}, ":")
 			if err := i.carrierStore.Set([]byte(key), []byte(inscription.EncodeEntries(entries))); err != nil {
 				log.Printf("[Carrier] failed to store %s: %v", key, err)
+			} else {
+				i.carrierGate.Add(key)
 			}
 		}
 	}
@@ -883,6 +892,10 @@ func (i *UTXOIndexer) loadCarrierEntries(points []string) [][]inscription.Entry 
 	var res [][]inscription.Entry
 	found := false
 	for _, p := range points {
+		if !i.carrierGate.MightContain(p) {
+			res = append(res, nil)
+			continue
+		}
 		entries := i.GetCarrierEntries([]string{p})[p]
 		res = append(res, entries)
 		if len(entries) > 0 {
@@ -942,6 +955,9 @@ func (i *UTXOIndexer) GetCarrierEntries(outpoints []string) map[string][]inscrip
 		return res
 	}
 	for _, p := range outpoints {
+		if !i.carrierGate.MightContain(p) {
+			continue
+		}
 		raw, err := i.carrierStore.Get([]byte(p))
 		if err != nil || len(raw) == 0 {
 			continue

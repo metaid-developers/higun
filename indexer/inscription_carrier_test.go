@@ -35,6 +35,11 @@ func TestProcessCarriersAndReorgCleanup(t *testing.T) {
 	if err := carrierStore.Set([]byte("commit-tx:0"), []byte(inscription.EncodeEntries([]inscription.Entry{commitEntry}))); err != nil {
 		t.Fatalf("seed commit carrier: %v", err)
 	}
+	gate := storage.NewBloomGate()
+	if err := gate.BuildFrom(carrierStore); err != nil {
+		t.Fatalf("build gate: %v", err)
+	}
+	idx.SetCarrierGate(gate)
 
 	block := &Block{
 		Height: 900,

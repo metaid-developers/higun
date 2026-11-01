@@ -57,7 +57,7 @@ func main() {
 	if cfg.BlockInfoIndexer {
 		startBlockIndexer(cfg)
 	}
-	utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, carrierGate, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
@@ -105,6 +105,7 @@ func main() {
 	idx := indexer.NewUTXOIndexer(params, utxoStore, addressStore, metaStore, spendStore)
 	idx.SetBalanceStores(balanceStore, rankStore)
 	idx.SetCarrierStore(carrierStore)
+	idx.SetCarrierGate(carrierGate)
 
 	// Set blockchain client for cache warmup
 	if bcClient != nil {
@@ -341,7 +342,7 @@ func startBlockIndexer(cfg *config.Config) {
 	go blockindexer.SaveBlockInfoData()
 	fmt.Println("blockindexer.IndexerInit success")
 }
-func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, carrierStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
+func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, carrierStore *storage.PebbleStore, carrierGate *storage.BloomGate, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
 	common.InitBytePool(params.BytePoolSizeKB)
 	log.Println("common.InitBytePool success")
 	storage.DbInit(params)
@@ -377,20 +378,37 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	}
 	log.Println("storage.NewPebbleStore rankStore success")
 
-	// Inscription carrier store: outpoint -> inscription entries. Low volume
-	// (only carrier outputs), so it opens with a small dedicated budget
-	// instead of drawing from the main-store memory split.
+	// Inscription carrier store: outpoint -> inscription entries. It grows to
+	// tens of millions of keys across the inscription-spam era, so it gets a
+	// dedicated budget large enough to keep its sstable indexes resident —
+	// with the original 8MB cache every miss re-read index blocks from disk
+	// and carrier Gets cost tens of milliseconds (2026-11-01 read-amplification
+	// incident).
 	carrierStore, err = storage.NewPebbleStoreWithOptions(params, cfg.DataDir, storage.StoreTypeCarrier, cfg.ShardCount, storage.PebbleOpenOptions{
-		CacheSizeBytes:              8 << 20,
-		MemTableSizeBytes:           16 << 20,
+		CacheSizeBytes:              256 << 20,
+		MemTableSizeBytes:           64 << 20,
 		MemTableStopWritesThreshold: 2,
-		MaxConcurrentCompactions:    1,
-		MaxOpenFiles:                1000,
+		MaxConcurrentCompactions:    2,
+		MaxOpenFiles:                5000,
 	})
 	if err != nil {
 		log.Fatalf("Failed to initialize carrier storage: %v", err)
 	}
 	log.Println("storage.NewPebbleStore carrierStore success")
+
+	// In-memory bloom gate over the carrier keys: nearly every carrier lookup
+	// is a miss, and without the gate those misses dominated block processing.
+	// The scan runs in the background; until it publishes, the gate lets every
+	// lookup through (conservative).
+	carrierGate = storage.NewBloomGate()
+	go func() {
+		started := time.Now()
+		if err := carrierGate.BuildFrom(carrierStore); err != nil {
+			log.Printf("[CarrierGate] build failed (%v); carrier lookups fall through to the store until restart", err)
+			return
+		}
+		log.Printf("[CarrierGate] built from %d carrier keys in %s", carrierGate.NumKeys(), time.Since(started).Round(time.Second))
+	}()
 
 	// 使用适配器架构创建区块链客户端
 	// Create blockchain client using adapter architecture
@@ -419,6 +437,9 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	log.Printf("Initializing mempool manager, ZMQ address: %s, network: %s", cfg.ZMQAddress, cfg.Network)
 	log.Printf("DEBUG: About to call NewMempoolManager with DataDir=%s", cfg.DataDir)
 	mempoolMgr = newMempoolManagerIfConfigured(cfg, utxoStore, carrierStore, chainCfg)
+	if mempoolMgr != nil {
+		mempoolMgr.SetCarrierGate(carrierGate)
+	}
 	log.Printf("DEBUG: NewMempoolManager returned, mempoolMgr is nil: %v", mempoolMgr == nil)
 	if mempoolMgr == nil {
 		if hasConfiguredZMQAddresses(cfg.ZMQAddress) {

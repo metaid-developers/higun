@@ -10,7 +10,7 @@ import (
 
 func TestDataFunction(t *testing.T) {
 	cfg, params := initConfig()
-	utxoStore, addressStore, spendStore, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, _, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestDataFunction(t *testing.T) {
 
 func TestDataFunction2(t *testing.T) {
 	cfg, params := initConfig()
-	utxoStore, addressStore, spendStore, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, _, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}

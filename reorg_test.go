@@ -65,7 +65,7 @@ func TestAddBlockData(t *testing.T) {
 	// 测试添加区块数据
 	blockPart := getBlockData(100003)
 	cfg, params := initConfig()
-	utxoStore, addressStore, spendStore, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, _, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestAddBlockData(t *testing.T) {
 func TestDelBlockData(t *testing.T) {
 	//getall
 	cfg, params := initConfig()
-	utxoStore, addressStore, spendStore, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, _, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestDelBlockData(t *testing.T) {
 }
 func TestGetAllCount(t *testing.T) {
 	cfg, params := initConfig()
-	utxoStore, addressStore, spendStore, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, _, _, _, _, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
