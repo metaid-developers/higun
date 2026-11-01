@@ -850,16 +850,34 @@ func (i *UTXOIndexer) processCarriers(block *Block) {
 	if i.carrierStore == nil || config.GlobalConfig == nil || config.GlobalConfig.RPC.Chain != "btc" {
 		return
 	}
+	// Carrier records accumulate per block and flush in ONE batched write:
+	// per-record Sets with pebble.Sync cost ~20k fsyncs on inscription-spam
+	// blocks (2026-11-01). Within-block inheritance is served from
+	// blockCarriers until the batch lands.
+	blockCarriers := make(map[string][]inscription.Entry)
+	batch := make(map[string][]string)
 	for _, tx := range block.Transactions {
 		if len(tx.Inputs) > 0 && strings.HasPrefix(tx.Inputs[0].TxPoint, zeroTxid+":") {
 			continue // coinbase: no meaningful carrier lineage
 		}
-		inputPoints := make([]string, len(tx.Inputs))
+		inputEntries := make([][]inscription.Entry, len(tx.Inputs))
+		anyCarrier := false
 		for idx, in := range tx.Inputs {
-			inputPoints[idx] = in.TxPoint
+			point := in.TxPoint
+			if entries, ok := blockCarriers[point]; ok {
+				inputEntries[idx] = entries
+				anyCarrier = true
+				continue
+			}
+			if !i.carrierGate.MightContain(point) {
+				continue
+			}
+			inputEntries[idx] = i.GetCarrierEntries([]string{point})[point]
+			if len(inputEntries[idx]) > 0 {
+				anyCarrier = true
+			}
 		}
-		inputEntries := i.loadCarrierEntries(inputPoints)
-		if len(tx.Reveals) == 0 && inputEntries == nil {
+		if len(tx.Reveals) == 0 && !anyCarrier {
 			continue
 		}
 		inputAmounts := i.resolveInputAmounts(tx)
@@ -877,35 +895,21 @@ func (i *UTXOIndexer) processCarriers(block *Block) {
 				continue
 			}
 			key := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(idx)}, ":")
-			if err := i.carrierStore.Set([]byte(key), []byte(inscription.EncodeEntries(entries))); err != nil {
-				log.Printf("[Carrier] failed to store %s: %v", key, err)
-			} else {
-				i.carrierGate.Add(key)
-			}
+			blockCarriers[key] = entries
+			batch[key] = []string{inscription.EncodeEntries(entries)}
 		}
 	}
-}
-
-// loadCarrierEntries reads inscription entries for outpoints. Returns nil
-// when no outpoint carries anything, the common case.
-func (i *UTXOIndexer) loadCarrierEntries(points []string) [][]inscription.Entry {
-	var res [][]inscription.Entry
-	found := false
-	for _, p := range points {
-		if !i.carrierGate.MightContain(p) {
-			res = append(res, nil)
-			continue
-		}
-		entries := i.GetCarrierEntries([]string{p})[p]
-		res = append(res, entries)
-		if len(entries) > 0 {
-			found = true
-		}
+	if len(batch) == 0 {
+		return
 	}
-	if !found {
-		return nil
+	if err := i.carrierStore.BulkSetMapConcurrent(&batch, 1); err != nil {
+		log.Printf("[Carrier] batch store failed for block %d: %v", block.Height, err)
 	}
-	return res
+	// Gate additions are unconditional: a key whose write failed becomes a
+	// harmless false positive (lookup misses) instead of a missed carrier.
+	for k := range batch {
+		i.carrierGate.Add(k)
+	}
 }
 
 func (i *UTXOIndexer) resolveInputAmounts(tx *Transaction) []int64 {
