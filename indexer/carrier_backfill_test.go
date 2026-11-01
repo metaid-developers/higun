@@ -33,6 +33,9 @@ func (f *backfillFakeClient) GetBlock(height int64) (*Block, error) {
 
 func newCarrierBackfillTestIndexer(t *testing.T) *UTXOIndexer {
 	t.Helper()
+	oldPause := carrierBackfillPause
+	carrierBackfillPause = 0
+	t.Cleanup(func() { carrierBackfillPause = oldPause })
 	idx := newBalanceIndexTestIndexer(t)
 	config.GlobalConfig.RPC.Chain = "btc"
 
