@@ -52,6 +52,7 @@ type UTXOIndexer struct {
 	utxoValidator           ConfirmedUTXOValidator
 	validateConfirmedUTXOs  bool
 	utxoValidationWorkers   int
+	spendNodeResolver       ConfirmedSpendNodeResolver // node fallback for unresolvable spend inputs
 	// Memory UTXO cache for performance
 	memUTXO         sync.Map // key: "txid:index" -> value: "address@amount@blockTime"
 	memUTXOCount    int64    // Number of UTXOs in memory
@@ -67,8 +68,11 @@ type UTXOIndexer struct {
 	reindexDeltas      map[string]confirmedBalanceDelta
 
 	// Error and diagnostics counters
-	memParseErrors     int64 // count of memUTXO parse failures (Fix 3)
-	unresolvedDBPoints int64 // count of dbQueryPoints not found in dbResult (Fix 4)
+	memParseErrors        int64 // count of memUTXO parse failures (Fix 3)
+	unresolvedDBPoints    int64 // count of dbQueryPoints not found in dbResult (Fix 4)
+	spendFallbackResolved int64 // spend inputs attributed via node fallback
+	spendFallbackFailures int64 // spend node fallback RPC failures
+	spendFallbackSkipped  int64 // spend inputs left unresolved by the fallback cap
 }
 
 var workers = 1
@@ -1052,21 +1056,36 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 			// Detect outpoints not found in dbResult
 			unresolvedCount := len(dbQueryPoints) - len(dbResult)
 			if unresolvedCount > 0 {
+				foundPoints := make(map[string]bool, len(dbResult))
+				for op := range dbResult {
+					foundPoints[op] = true
+				}
+				var unresolvedPoints []string
+				for _, op := range dbQueryPoints {
+					if !foundPoints[op] {
+						unresolvedPoints = append(unresolvedPoints, op)
+					}
+				}
 				atomic.AddInt64(&i.unresolvedDBPoints, int64(unresolvedCount))
 				total := atomic.LoadInt64(&i.unresolvedDBPoints)
 				if unresolvedCount > 10 || total%100 == 0 {
 					log.Printf("[UTXO] WARNING: %d unresolved dbQueryPoints at height=%d (total=%d)",
 						unresolvedCount, block.Height, total)
-					foundPoints := make(map[string]bool, len(dbResult))
-					for op := range dbResult {
-						foundPoints[op] = true
-					}
 					sampleCount := 0
-					for _, op := range dbQueryPoints {
-						if !foundPoints[op] && sampleCount < 3 {
+					for _, op := range unresolvedPoints {
+						if sampleCount < 3 {
 							log.Printf("[UTXO]   Example unresolved: %s", op)
 							sampleCount++
 						}
+					}
+				}
+				// Node-side fallback: attribute the spend from the parent tx
+				// so polluted rows stop minting phantom confirmed balances.
+				// reindex runs skip it: rows are rebuilt from block data there
+				// and a full replay would flood the node with RPCs.
+				if !reindex {
+					if fallbackResolved := i.resolveUnresolvedSpendInputs(unresolvedPoints, addressResult, balanceDeltas, int64(block.Height)); fallbackResolved > 0 {
+						unresolvedCount -= fallbackResolved
 					}
 				}
 			}
