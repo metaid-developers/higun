@@ -26,6 +26,7 @@ type MempoolManager struct {
 	mu              sync.RWMutex         // protects MempoolIncomeDB and MempoolSpendDB during rebuild
 	utxoStore       *storage.PebbleStore // Main UTXO storage, using sharding
 	carrierStore    *storage.PebbleStore // Inscription carrier store (outpoint -> entries)
+	carrierGate     *storage.BloomGate   // In-memory bloom over carrier keys; nil = always fall through
 	MempoolIncomeDB *storage.SimpleDB    // Mempool income database
 	MempoolSpendDB  *storage.SimpleDB    // Mempool spend database
 	chainCfg        *chaincfg.Params
@@ -239,6 +240,11 @@ func (m *MempoolManager) GetUtxoAddress(txHash string, index uint32) (string, er
 	return address, nil
 }
 
+// SetCarrierGate attaches the in-memory bloom gate over the carrier store.
+func (m *MempoolManager) SetCarrierGate(gate *storage.BloomGate) {
+	m.carrierGate = gate
+}
+
 // GetUtxoAmount resolves an input's satoshi amount from the confirmed
 // utxoStore row or the mempool-owned row; -1 when unknown.
 func (m *MempoolManager) GetUtxoAmount(txHash string, index uint32) int64 {
@@ -274,10 +280,12 @@ func (m *MempoolManager) processCarriers(tx *wire.MsgTx) {
 	foundCarriers := false
 	for idx, in := range tx.TxIn {
 		inputPoints[idx] = in.PreviousOutPoint.String()
-		if raw, err := m.carrierStore.Get([]byte(inputPoints[idx])); err == nil && len(raw) > 0 {
-			inputEntries[idx] = inscription.DecodeEntries(string(raw))
-			if len(inputEntries[idx]) > 0 {
-				foundCarriers = true
+		if m.carrierGate.MightContain(inputPoints[idx]) {
+			if raw, err := m.carrierStore.Get([]byte(inputPoints[idx])); err == nil && len(raw) > 0 {
+				inputEntries[idx] = inscription.DecodeEntries(string(raw))
+				if len(inputEntries[idx]) > 0 {
+					foundCarriers = true
+				}
 			}
 		}
 		inputAmounts[idx] = m.GetUtxoAmount(in.PreviousOutPoint.Hash.String(), in.PreviousOutPoint.Index)
@@ -298,6 +306,8 @@ func (m *MempoolManager) processCarriers(tx *wire.MsgTx) {
 		key := txHash + ":" + strconv.Itoa(idx)
 		if err := m.carrierStore.Set([]byte(key), []byte(inscription.EncodeEntries(entries))); err != nil {
 			log.Printf("[Carrier] failed to store %s: %v", key, err)
+		} else {
+			m.carrierGate.Add(key)
 		}
 	}
 }

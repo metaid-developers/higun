@@ -118,6 +118,27 @@ func (s *PebbleStore) DeleteKey(key string) error {
 	return db.Delete([]byte(key), pebble.Sync)
 }
 
+// IterateKeys walks every key across all shards in unspecified order. Return
+// false from fn to stop early.
+func (s *PebbleStore) IterateKeys(fn func(key string) bool) error {
+	for _, db := range s.shards {
+		iter, err := db.NewIter(nil)
+		if err != nil {
+			return err
+		}
+		for iter.First(); iter.Valid(); iter.Next() {
+			if !fn(string(iter.Key())) {
+				iter.Close()
+				return nil
+			}
+		}
+		if err := iter.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type PebbleOpenOptions struct {
 	ReadOnly                    bool
 	CacheSizeBytes              int64
