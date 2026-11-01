@@ -22,6 +22,13 @@ const CarrierBackfillDefaultStart int64 = 767430
 // carrierBackfillProgressEvery controls how often progress is persisted.
 const carrierBackfillProgressEvery int64 = 10
 
+// carrierBackfillPause enforces a duty-cycle gap between blocks so the walk
+// cannot starve live indexing: the full-speed run pinned the 2-core
+// production host at ~200% CPU and pushed the runtime against its Go memory
+// limit, falling ~60 blocks behind the chain before being paused
+// (2026-11-01). Tests zero it via this var.
+var carrierBackfillPause = 5 * time.Second
+
 // carrierBackfillRunning is 1 while a backfill walk is in flight; CAS keeps
 // it single-owner, mirroring richListRefreshing.
 var carrierBackfillRunning atomic.Int32
@@ -80,6 +87,9 @@ func (i *UTXOIndexer) StartCarrierBackfill(startHeight int64) (bool, error) {
 			i.processCarriers(block)
 			if h%carrierBackfillProgressEvery == 0 {
 				i.saveBackfillProgress(h)
+			}
+			if carrierBackfillPause > 0 {
+				time.Sleep(carrierBackfillPause)
 			}
 		}
 		i.saveBackfillProgress(i.lastBackfillProgressTarget())

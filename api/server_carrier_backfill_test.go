@@ -15,6 +15,8 @@ import (
 
 func newCarrierBackfillTestServer(t *testing.T) (*Server, *indexer.UTXOIndexer, *storage.MetaStore) {
 	t.Helper()
+	// The pause between blocks is bypassed by seeding lastIndexed below the
+	// requested start, so the walk exits before processing any block.
 
 	oldGlobalConfig := config.GlobalConfig
 	config.GlobalConfig = &config.Config{
@@ -53,9 +55,10 @@ func newCarrierBackfillTestServer(t *testing.T) (*Server, *indexer.UTXOIndexer, 
 func TestCarrierBackfillEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	server, idx, metaStore := newCarrierBackfillTestServer(t)
-	// Seed an indexed height so the walk terminates immediately (start 100 is
-	// already covered), and give the indexer a client so the trigger succeeds.
-	if err := metaStore.Set([]byte("last_indexed_height"), []byte("100")); err != nil {
+	// Seed an indexed height BELOW the requested start (100) so the walk
+	// terminates immediately without processing or pausing, and give the
+	// indexer a client so the trigger succeeds.
+	if err := metaStore.Set([]byte("last_indexed_height"), []byte("99")); err != nil {
 		t.Fatalf("seed height: %v", err)
 	}
 	idx.SetBlockchainClient(&carrierBackfillNoopClient{})
@@ -79,7 +82,7 @@ func TestCarrierBackfillEndpoints(t *testing.T) {
 
 	// Trigger with reset on a fresh run: started must be true.
 	rec = httptest.NewRecorder()
-	server.Router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/carriers/backfill?start=100&reset=true", nil))
+	server.Router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/carriers/backfill?start=100&reset=true", nil)) // walk exits at once: 100 > 99
 	if rec.Code != http.StatusOK {
 		t.Fatalf("trigger code = %d body=%s", rec.Code, rec.Body.String())
 	}
