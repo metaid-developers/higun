@@ -382,11 +382,13 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	// tens of millions of keys across the inscription-spam era, so it gets a
 	// dedicated budget large enough to keep its sstable indexes resident —
 	// with the original 8MB cache every miss re-read index blocks from disk
-	// and carrier Gets cost tens of milliseconds (2026-11-01 read-amplification
-	// incident).
+	// and carrier Gets cost tens of milliseconds (2026-11-01
+	// read-amplification incident). 128MB cache / 16MB memtables keeps that
+	// fixed while staying well under the container budget that the 64MB
+	// memtables blew through during the 2026-11-02 OOM.
 	carrierStore, err = storage.NewPebbleStoreWithOptions(params, cfg.DataDir, storage.StoreTypeCarrier, cfg.ShardCount, storage.PebbleOpenOptions{
-		CacheSizeBytes:              256 << 20,
-		MemTableSizeBytes:           64 << 20,
+		CacheSizeBytes:              128 << 20,
+		MemTableSizeBytes:           16 << 20,
 		MemTableStopWritesThreshold: 2,
 		MaxConcurrentCompactions:    2,
 		MaxOpenFiles:                5000,
