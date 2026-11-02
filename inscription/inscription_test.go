@@ -2,6 +2,8 @@ package inscription
 
 import (
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -217,5 +219,59 @@ func TestEntriesEncodeDecodeRoundtrip(t *testing.T) {
 	}
 	if DecodeEntries("") != nil || DecodeEntries("garbage") != nil {
 		t.Errorf("empty/garbage input should decode to nil")
+	}
+}
+
+// TestHeuristicInheritanceStaysBounded reproduces the exponential blowup
+// that produced 1.3GB carrier rows: a dust output carrying an unknown-offset
+// entry is spent into many dust outputs, repeatedly. The chain must stay
+// 1:1 and capped, never fan out.
+func TestHeuristicInheritanceStaysBounded(t *testing.T) {
+	entries := []Entry{{ID: "seed", Kind: KindMRC20Carrier, SatOffset: -1}}
+	for hop := 0; hop < 20; hop++ {
+		// 200 dust outputs per hop: the pre-fix code multiplied the entry
+		// count by 200 each hop (200^20 rows).
+		outputAmounts := make([]int64, 200)
+		for i := range outputAmounts {
+			outputAmounts[i] = 546
+		}
+		inputEntries := make([][]Entry, 1)
+		inputEntries[0] = entries
+		out := ComputeOutputCarriers("tx", nil, inputEntries, []int64{546}, outputAmounts)
+		total := 0
+		for _, o := range out {
+			total += len(o)
+		}
+		if total != 1 {
+			t.Fatalf("hop %d: total entries = %d, want exactly 1 (1:1 inheritance)", hop, total)
+		}
+		entries = nil
+		for _, o := range out {
+			entries = append(entries, o...)
+		}
+	}
+}
+
+func TestMaxEntriesPerOutputCap(t *testing.T) {
+	// 100 known-offset carrier inputs consolidated into one output: the
+	// output's list is capped at MaxEntriesPerOutput.
+	inputEntries := make([][]Entry, 100)
+	inputAmounts := make([]int64, 100)
+	for i := range inputEntries {
+		inputEntries[i] = []Entry{{ID: fmt.Sprintf("c%03di0", i), Kind: KindOrdinal, SatOffset: 0}}
+		inputAmounts[i] = 546
+	}
+	out := ComputeOutputCarriers("tx", nil, inputEntries, inputAmounts, []int64{100 * 546})
+	if len(out[0]) != MaxEntriesPerOutput {
+		t.Fatalf("capped entries = %d, want %d", len(out[0]), MaxEntriesPerOutput)
+	}
+}
+
+func TestDecodeEntriesBounded(t *testing.T) {
+	if DecodeEntriesBounded(strings.Repeat("a@b@0,", 100000)) != nil {
+		t.Fatal("oversized row must decode to nil")
+	}
+	if got := DecodeEntriesBounded("a@b@0"); len(got) != 1 {
+		t.Fatalf("normal row decoded to %+v", got)
 	}
 }

@@ -29,6 +29,19 @@ const (
 // carrier. 546 is the conventional inscription carrier size.
 const HeuristicCarrierMaxSatoshi = 546
 
+// MaxEntriesPerOutput caps the entry list any single output may carry.
+// Without it the <=546 heuristic amplifies exponentially: an unknown-offset
+// carrier copied to every dust output of a spend is copied again on the
+// next hop, and in the 2023 inscription-spam era (thousands of dust outputs
+// per block) rows reached 1.3GB and OOM-killed the indexer
+// (2026-11-02). Real-world outputs carry 1-3 entries.
+const MaxEntriesPerOutput = 64
+
+// MaxEncodedRowBytes bounds a stored carrier row. Rows above this are
+// poison from the pre-cap era and are skipped on read and deleted by the
+// boot-time shrink pass.
+const MaxEncodedRowBytes = 256 * 1024
+
 // Entry is one inscription carried by a UTXO.
 type Entry struct {
 	ID        string // ordinal-style id "<reveal txid>i<input index>"
@@ -225,19 +238,28 @@ func ComputeOutputCarriers(txid string, reveals []Reveal, inputEntries [][]Entry
 		for idx, amt := range outputAmounts {
 			if satPos < acc+amt {
 				e.SatOffset = satPos - acc
-				out[idx] = append(out[idx], e)
+				if len(out[idx]) < MaxEntriesPerOutput {
+					out[idx] = append(out[idx], e)
+				}
 				return
 			}
 			acc += amt
 		}
 		// The sat went to fees; the carrier is destroyed.
 	}
+	// heuristic inherits 1:1 onto the FIRST dust output only. Copying to
+	// every dust output made the unknown-offset population grow
+	// exponentially across chained spends; one landing spot keeps it
+	// bounded while still marking a likely carrier.
 	heuristic := func(e Entry) {
 		for idx, amt := range outputAmounts {
 			if amt <= HeuristicCarrierMaxSatoshi {
-				carried := e
-				carried.SatOffset = -1
-				out[idx] = append(out[idx], carried)
+				if len(out[idx]) < MaxEntriesPerOutput {
+					carried := e
+					carried.SatOffset = -1
+					out[idx] = append(out[idx], carried)
+				}
+				return
 			}
 		}
 	}
@@ -246,7 +268,9 @@ func ComputeOutputCarriers(txid string, reveals []Reveal, inputEntries [][]Entry
 		e := Entry{ID: txid + "i" + strconv.Itoa(r.InputIndex), Kind: r.Kind}
 		if r.Pointer >= 0 && int(r.Pointer) < len(outputAmounts) {
 			e.SatOffset = 0
-			out[r.Pointer] = append(out[r.Pointer], e)
+			if len(out[r.Pointer]) < MaxEntriesPerOutput {
+				out[r.Pointer] = append(out[r.Pointer], e)
+			}
 			continue
 		}
 		if !allKnown || r.InputIndex >= len(inputAmounts) {
@@ -293,6 +317,15 @@ func EncodeEntries(entries []Entry) string {
 		parts = append(parts, e.ID+"@"+e.Kind+"@"+strconv.FormatInt(e.SatOffset, 10))
 	}
 	return strings.Join(parts, ",")
+}
+
+// DecodeEntriesBounded parses a carrier-store value but refuses rows above
+// MaxEncodedRowBytes: pre-cap poison rows must never be materialized.
+func DecodeEntriesBounded(raw string) []Entry {
+	if len(raw) > MaxEncodedRowBytes {
+		return nil
+	}
+	return DecodeEntries(raw)
 }
 
 // DecodeEntries parses a carrier-store value. Unparsable segments are skipped.
