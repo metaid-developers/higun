@@ -402,9 +402,35 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	// In-memory bloom gate over the carrier keys: nearly every carrier lookup
 	// is a miss, and without the gate those misses dominated block processing.
 	// The scan runs in the background; until it publishes, the gate lets every
-	// lookup through (conservative).
+	// lookup through (conservative). NOTE: the gate goroutine starts after
+	// metaStore is created below — it needs the purge-flag store.
 	carrierGate = storage.NewBloomGate()
+
+
+	// 使用适配器架构创建区块链客户端
+	// Create blockchain client using adapter architecture
+	log.Printf("Initializing blockchain adapter: chain=%s", cfg.Chain)
+	bcClient, err = blockchain.NewClientWithAdapter(cfg)
+	if err != nil {
+		log.Fatalf("Failed to create blockchain client: %v", err)
+	}
+	//defer bcClient.Shutdown()
+	log.Printf("✓ Blockchain adapter initialized successfully: %s", cfg.Chain)
+	// Create metadata storage (create early for mempool cleanup use)
+	metaStore, err = storage.NewMetaStore(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("Failed to create metadata storage: %v", err)
+	}
+	//defer metaStore.Close()
+	log.Println("storage.NewMetaStore metaStore success")
+	// Purge poisoned carrier rows once, then build the bloom gate. Runs here
+	// because both carrierStore and metaStore now exist (starting it at the
+	// carrierStore block dereferenced a nil metaStore and crash-looped the
+	// container, 2026-11-02).
 	go func() {
+		if carrierGate == nil || carrierStore == nil || metaStore == nil {
+			return
+		}
 		// One-shot poison purge: rows inflated by the pre-cap heuristic
 		// amplification (up to 1.3GB) must never be read or indexed.
 		const carrierPoisonCleanupDone = "carrier_poison_cleanup_done"
@@ -427,23 +453,6 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 		}
 		log.Printf("[CarrierGate] built from %d carrier keys in %s", carrierGate.NumKeys(), time.Since(started).Round(time.Second))
 	}()
-
-	// 使用适配器架构创建区块链客户端
-	// Create blockchain client using adapter architecture
-	log.Printf("Initializing blockchain adapter: chain=%s", cfg.Chain)
-	bcClient, err = blockchain.NewClientWithAdapter(cfg)
-	if err != nil {
-		log.Fatalf("Failed to create blockchain client: %v", err)
-	}
-	//defer bcClient.Shutdown()
-	log.Printf("✓ Blockchain adapter initialized successfully: %s", cfg.Chain)
-	// Create metadata storage (create early for mempool cleanup use)
-	metaStore, err = storage.NewMetaStore(cfg.DataDir)
-	if err != nil {
-		log.Fatalf("Failed to create metadata storage: %v", err)
-	}
-	//defer metaStore.Close()
-	log.Println("storage.NewMetaStore metaStore success")
 	// Get chain parameters
 	chainCfg, err := cfg.GetChainParams()
 	if err != nil {
