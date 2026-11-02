@@ -34,8 +34,13 @@ func (f *backfillFakeClient) GetBlock(height int64) (*Block, error) {
 func newCarrierBackfillTestIndexer(t *testing.T) *UTXOIndexer {
 	t.Helper()
 	oldPause := carrierBackfillPause
+	oldMemPercent := carrierBackfillMemPercent
 	carrierBackfillPause = 0
-	t.Cleanup(func() { carrierBackfillPause = oldPause })
+	carrierBackfillMemPercent = func() float64 { return 0 }
+	t.Cleanup(func() {
+		carrierBackfillPause = oldPause
+		carrierBackfillMemPercent = oldMemPercent
+	})
 	idx := newBalanceIndexTestIndexer(t)
 	config.GlobalConfig.RPC.Chain = "btc"
 
@@ -203,5 +208,35 @@ func TestCarrierBackfillResetClearsProgress(t *testing.T) {
 	}
 	if _, ok := idx.loadBackfillProgress(); ok {
 		t.Fatal("progress should be cleared")
+	}
+}
+
+func TestCarrierBackfillSelfPausesOnMemoryPressure(t *testing.T) {
+	idx := newCarrierBackfillTestIndexer(t)
+	setLastIndexedHeight(t, idx, 900)
+	client := &backfillFakeClient{blocks: twoBlockRevealHistory(t, idx)}
+	idx.SetBlockchainClient(client)
+
+	oldMemPercent := carrierBackfillMemPercent
+	carrierBackfillMemPercent = func() float64 { return 90 }
+	t.Cleanup(func() { carrierBackfillMemPercent = oldMemPercent })
+
+	started, err := idx.StartCarrierBackfill(900)
+	if err != nil || !started {
+		t.Fatalf("StartCarrierBackfill = %v, %v", started, err)
+	}
+	waitForBackfillDone(t, idx)
+
+	// The gate fires at h=900 (10-block cadence) AFTER processing that block:
+	// block 900's records exist, block 901's do not, and the walk stopped.
+	carriers := idx.GetCarrierEntries([]string{"reveal-tx:1", "spend-tx:0"})
+	if len(carriers["reveal-tx:1"]) == 0 {
+		t.Fatal("block 900 was before the gate check and should have records")
+	}
+	if len(carriers["spend-tx:0"]) != 0 {
+		t.Fatal("block 901 must not be processed after the memory self-pause")
+	}
+	if running, progress, _ := idx.CarrierBackfillStatus(); running {
+		t.Fatalf("walk should not be running; progress=%d", progress)
 	}
 }
