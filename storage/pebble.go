@@ -118,16 +118,17 @@ func (s *PebbleStore) DeleteKey(key string) error {
 	return db.Delete([]byte(key), pebble.Sync)
 }
 
-// IterateKeys walks every key across all shards in unspecified order. Return
-// false from fn to stop early.
-func (s *PebbleStore) IterateKeys(fn func(key string) bool) error {
+// IterateKeys walks every key-value pair across all shards in unspecified
+// order. The value slice is only valid inside fn. Return false from fn to
+// stop early.
+func (s *PebbleStore) IterateKeys(fn func(key string, value []byte) bool) error {
 	for _, db := range s.shards {
 		iter, err := db.NewIter(nil)
 		if err != nil {
 			return err
 		}
 		for iter.First(); iter.Valid(); iter.Next() {
-			if !fn(string(iter.Key())) {
+			if !fn(string(iter.Key()), iter.Value()) {
 				iter.Close()
 				return nil
 			}
@@ -137,6 +138,27 @@ func (s *PebbleStore) IterateKeys(fn func(key string) bool) error {
 		}
 	}
 	return nil
+}
+
+// ShrinkOversizedValues deletes rows larger than maxBytes and reports how
+// many were removed. Used to purge poison rows (e.g. carrier rows inflated
+// by the pre-cap heuristic amplification) that must never be read again.
+func (s *PebbleStore) ShrinkOversizedValues(maxBytes int, onDelete func(key string, size int)) (int, error) {
+	removed := 0
+	err := s.IterateKeys(func(key string, value []byte) bool {
+		if len(value) <= maxBytes {
+			return true
+		}
+		if err := s.DeleteKey(key); err != nil {
+			return true // keep scanning; the row stays and will be logged
+		}
+		removed++
+		if onDelete != nil {
+			onDelete(key, len(value))
+		}
+		return true
+	})
+	return removed, err
 }
 
 type PebbleOpenOptions struct {

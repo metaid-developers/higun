@@ -966,7 +966,7 @@ func (i *UTXOIndexer) GetCarrierEntries(outpoints []string) map[string][]inscrip
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		if entries := inscription.DecodeEntries(string(raw)); len(entries) > 0 {
+		if entries := inscription.DecodeEntriesBounded(string(raw)); len(entries) > 0 {
 			res[p] = entries
 		}
 	}

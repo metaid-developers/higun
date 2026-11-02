@@ -47,7 +47,7 @@ func (g *BloomGate) BuildFrom(store *PebbleStore) error {
 		return fmt.Errorf("bloom gate: nil store")
 	}
 	var count uint64
-	err := store.IterateKeys(func(string) bool {
+	err := store.IterateKeys(func(string, []byte) bool {
 		count++
 		return true
 	})
@@ -59,7 +59,7 @@ func (g *BloomGate) BuildFrom(store *PebbleStore) error {
 		nBits = 1 << 16
 	}
 	fresh := &BloomGate{nBits: nBits, bits: make([]uint64, (nBits+63)/64), numKeys: count}
-	err = store.IterateKeys(func(key string) bool {
+	err = store.IterateKeys(func(key string, _ []byte) bool {
 		fresh.add(key)
 		return true
 	})

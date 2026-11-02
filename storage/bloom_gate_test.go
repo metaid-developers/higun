@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/metaid/utxo_indexer/config"
@@ -86,5 +87,39 @@ func TestBloomGateNilAndUnpublishedFallThrough(t *testing.T) {
 	unpublished := NewBloomGate()
 	if !unpublished.MightContain("anything") {
 		t.Fatal("unpublished gate must fall through")
+	}
+}
+
+func TestShrinkOversizedValuesDeletesPoisonRows(t *testing.T) {
+	store, err := NewPebbleStore(config.IndexerParams{}, t.TempDir(), StoreTypeCarrier, 1)
+	if err != nil {
+		t.Fatalf("NewPebbleStore: %v", err)
+	}
+	defer store.Close()
+
+	small := []byte("a@b@0,c@d@1")
+	poison := []byte(strings.Repeat("a@b@0,", 50000)) // ~300KB > 256KB
+	if err := store.Set([]byte("ok:0"), small); err != nil {
+		t.Fatalf("seed small: %v", err)
+	}
+	if err := store.Set([]byte("poison:0"), poison); err != nil {
+		t.Fatalf("seed poison: %v", err)
+	}
+
+	var deleted []string
+	removed, err := store.ShrinkOversizedValues(256*1024, func(key string, size int) {
+		deleted = append(deleted, key)
+	})
+	if err != nil {
+		t.Fatalf("ShrinkOversizedValues: %v", err)
+	}
+	if removed != 1 || len(deleted) != 1 || deleted[0] != "poison:0" {
+		t.Fatalf("removed=%d deleted=%v, want poison:0 only", removed, deleted)
+	}
+	if _, err := store.Get([]byte("ok:0")); err != nil {
+		t.Fatalf("small row must survive: %v", err)
+	}
+	if _, err := store.Get([]byte("poison:0")); err != ErrNotFound {
+		t.Fatalf("poison row must be gone, got err=%v", err)
 	}
 }

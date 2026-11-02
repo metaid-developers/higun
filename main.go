@@ -23,6 +23,7 @@ import (
 	"github.com/metaid/utxo_indexer/storage"
 	"github.com/metaid/utxo_indexer/syslogs"
 	"github.com/metaid/utxo_indexer/wallet"
+	"github.com/metaid/utxo_indexer/inscription"
 )
 
 var ApiServer *api.Server
@@ -404,6 +405,21 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	// lookup through (conservative).
 	carrierGate = storage.NewBloomGate()
 	go func() {
+		// One-shot poison purge: rows inflated by the pre-cap heuristic
+		// amplification (up to 1.3GB) must never be read or indexed.
+		const carrierPoisonCleanupDone = "carrier_poison_cleanup_done"
+		if _, err := metaStore.Get([]byte(carrierPoisonCleanupDone)); errors.Is(err, storage.ErrNotFound) {
+			purgeStart := time.Now()
+			removed, err := carrierStore.ShrinkOversizedValues(inscription.MaxEncodedRowBytes, func(key string, size int) {
+				log.Printf("[CarrierShrink] deleted poisoned carrier row %s (%d bytes)", key, size)
+			})
+			if err != nil {
+				log.Printf("[CarrierShrink] scan failed (%v); will retry next boot", err)
+			} else {
+				log.Printf("[CarrierShrink] removed %d oversized rows in %s", removed, time.Since(purgeStart).Round(time.Second))
+				_ = metaStore.Set([]byte(carrierPoisonCleanupDone), []byte(strconv.FormatInt(time.Now().Unix(), 10)))
+			}
+		}
 		started := time.Now()
 		if err := carrierGate.BuildFrom(carrierStore); err != nil {
 			log.Printf("[CarrierGate] build failed (%v); carrier lookups fall through to the store until restart", err)

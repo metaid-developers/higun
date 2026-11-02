@@ -315,7 +315,7 @@ func (m *MempoolManager) processCarriers(tx *wire.MsgTx) {
 		inputPoints[idx] = in.PreviousOutPoint.String()
 		if m.carrierGate.MightContain(inputPoints[idx]) {
 			if raw, err := m.carrierStore.Get([]byte(inputPoints[idx])); err == nil && len(raw) > 0 {
-				inputEntries[idx] = inscription.DecodeEntries(string(raw))
+				inputEntries[idx] = inscription.DecodeEntriesBounded(string(raw))
 				if len(inputEntries[idx]) > 0 {
 					foundCarriers = true
 				}
