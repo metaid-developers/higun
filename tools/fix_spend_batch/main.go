@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -19,6 +22,11 @@ import (
 // are skipped; the whole row is deduplicated and sorted, so the run is
 // idempotent. Like fix_single_spend it needs the pebble store exclusively
 // (stop the indexer container first).
+//
+// With -clear-balance the tracked address_balance row of every address in the
+// records file is deleted (together with its rank entry) so /balance
+// recomputes from the repaired stores; the same semantics as
+// repair_shifted_spends -clear-balance, scoped to the records-file addresses.
 func main() {
 	var (
 		recordsFile = flag.String("records-file", "", "path to records file (address,record per line)")
@@ -27,6 +35,7 @@ func main() {
 		cpuCores    = flag.Int("cpu", 1, "CPU cores for storage tuning")
 		memoryGB    = flag.Int("memory", 2, "memory GB for storage tuning")
 		dryRun      = flag.Bool("dry-run", false, "report what would be written without writing")
+		clearBals   = flag.Bool("clear-balance", false, "also delete tracked address_balance rows (and rank entries) for the records-file addresses")
 	)
 	flag.Parse()
 	if *recordsFile == "" {
@@ -69,7 +78,67 @@ func main() {
 	if err != nil {
 		log.Fatalf("apply: %v", err)
 	}
+
+	if *clearBals {
+		if *dryRun {
+			fmt.Println("clear-balance: skipped under -dry-run")
+		} else if err := clearTrackedBalanceRows(params, *dataDir, *shardCount, byAddress); err != nil {
+			log.Fatalf("clear-balance: %v", err)
+		}
+	}
+
 	fmt.Printf("done: addresses=%d records_added=%d dry_run=%v\n", len(byAddress), added, *dryRun)
+}
+
+// clearTrackedBalanceRows deletes the tracked balance row and the rank entry
+// of every given address so /balance and /rich-list recompute from the
+// repaired stores. The rank key matches indexer.balanceRankKey.
+func clearTrackedBalanceRows(params config.IndexerParams, dataDir string, shardCount int, byAddress map[string][]string) error {
+	balanceStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeAddressBalance, shardCount)
+	if err != nil {
+		return fmt.Errorf("open balance store: %w", err)
+	}
+	defer balanceStore.Close()
+	rankStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeBalanceRank, shardCount)
+	if err != nil {
+		return fmt.Errorf("open rank store: %w", err)
+	}
+	defer rankStore.Close()
+
+	addrs := make([]string, 0, len(byAddress))
+	for addr := range byAddress {
+		addrs = append(addrs, addr)
+	}
+	slices.Sort(addrs)
+
+	for _, addr := range addrs {
+		raw, err := balanceStore.Get([]byte(addr))
+		if errors.Is(err, storage.ErrNotFound) {
+			log.Printf("%s: no tracked balance row", addr)
+			continue
+		} else if err != nil {
+			return fmt.Errorf("read balance row for %s: %w", addr, err)
+		}
+		var row struct {
+			BalanceSatoshi int64 `json:"balance_satoshi"`
+			UTXOCount      int64 `json:"utxo_count"`
+		}
+		if jsonErr := json.Unmarshal(raw, &row); jsonErr != nil {
+			return fmt.Errorf("parse balance row for %s: %w", addr, jsonErr)
+		}
+		if err := balanceStore.Delete([]byte(addr)); err != nil {
+			return fmt.Errorf("delete balance row for %s: %w", addr, err)
+		}
+		log.Printf("%s: cleared balance row (balance=%d utxo_count=%d)", addr, row.BalanceSatoshi, row.UTXOCount)
+		if row.BalanceSatoshi > 0 {
+			rankKey := fmt.Sprintf("%019d:%s", uint64(math.MaxInt64)-uint64(row.BalanceSatoshi), addr)
+			if err := rankStore.Delete([]byte(rankKey)); err != nil {
+				return fmt.Errorf("delete rank entry for %s: %w", addr, err)
+			}
+			log.Printf("%s: cleared rank entry %s", addr, rankKey)
+		}
+	}
+	return nil
 }
 
 // applyRecords merges records into each address's spend row with a single
