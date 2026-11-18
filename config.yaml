@@ -14,6 +14,9 @@ cpu_cores: 1 # 4-core CPU
 memory_gb: 4 # 64GB memory
 high_perf: true # Prefer performance
 api_port: "3001"
+# 破坏性管理端点(如 /blocks/reindex)的鉴权令牌: 留空 = 端点禁用(403)
+# 设置后调用方必须携带 X-Admin-Token 请求头
+admin_token: ""
 zmq_address:
   - "tcp://127.0.0.1:28333" # ZeroMQ connection address
 mempool_clean_start_height: 300 # 已废弃: 现在自动判断，仅在同步到最新区块时才清理内存池
