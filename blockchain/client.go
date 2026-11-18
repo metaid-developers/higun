@@ -626,8 +626,15 @@ func (c *Client) CheckReorg(idx *indexer.UTXOIndexer) {
 		// fmt.Println(">>>>>", reorgHeight, endHeight)
 		if reorgHeight > 0 {
 			log.Println("find reorg !!")
-			// Handle reorganization
-			idx.HandleReorg(int64(reorgHeight)+1, int64(endHeight), c)
+			// Handle reorganization. A failed rollback must stay visible:
+			// silently ignoring it (the old behavior) left the reorged-out
+			// block's income rows behind and minted phantom balances. The
+			// next cycle retries.
+			if err := idx.HandleReorg(int64(reorgHeight)+1, int64(endHeight), c); err != nil {
+				log.Printf("Reorg rollback failed for [%d, %d]: %v (will retry next cycle)", reorgHeight+1, endHeight, err)
+			} else {
+				log.Printf("Reorg rollback completed for [%d, %d]", reorgHeight+1, endHeight)
+			}
 		}
 		time.Sleep(10 * time.Minute)
 		//time.Sleep(10 * time.Second)
@@ -715,8 +722,18 @@ func (c *Client) SyncBlocks(idx *indexer.UTXOIndexer, checkInterval time.Duratio
 		reorgHeight, _ := c.FindReorgHeight()
 		if reorgHeight > 0 {
 			log.Println("find reorg !!")
-			// Handle reorganization
-			idx.HandleReorg(int64(reorgHeight)+1, int64(lastHeight), c)
+			// Handle reorganization. On rollback failure, skip this sync
+			// round: indexing new blocks on top of a failed rollback would
+			// compound the divergence (the next round retries the rollback).
+			if err := idx.HandleReorg(int64(reorgHeight)+1, int64(lastHeight), c); err != nil {
+				log.Printf("Reorg rollback failed for [%d, %d], skipping this sync round: %v", reorgHeight+1, lastHeight, err)
+				select {
+				case <-stopCh:
+					return nil
+				case <-time.After(checkInterval):
+				}
+				continue
+			}
 		}
 		// Sync new blocks
 		for height := lastHeight + 1; height <= currentHeight; height++ {

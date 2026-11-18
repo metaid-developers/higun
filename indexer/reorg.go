@@ -7,46 +7,199 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/syslogs"
 )
 
 var IsHandleReorg bool
 
+// DeleteDataByBlockHeight rolls back all traces of one block. Rollback data is
+// rebuilt from the chain first (the RPC path is always available and its
+// spend attribution is resolved against the still-present parent rows), and
+// the blockfile archive is only a fallback — archive writes are async and
+// disabled by default, so a silent no-op there used to leave the rolled-back
+// block's income rows behind and mint phantom confirmed balances.
 func (idx *UTXOIndexer) DeleteDataByBlockHeight(blockHeight int64) error {
-	// Implement the logic to delete data by block height
-	//先看看有没有独立文件
-	block, err := LoadFBlockPart(blockHeight, "", -1)
-	if err == nil {
-		// 找到独立文件，进行删除
-		if err := idx.DoDelete(block); err != nil {
-			return fmt.Errorf("failed to delete block %d: %w", blockHeight, err)
+	block, chainErr := idx.buildRollbackBlockFromChain(blockHeight)
+	if chainErr != nil {
+		archived, archiveErr := loadRollbackBlockFromFiles(blockHeight)
+		if archiveErr != nil {
+			return fmt.Errorf("no rollback data for block %d (chain: %v, archive: %v)", blockHeight, chainErr, archiveErr)
 		}
+		block = archived
 	}
-	//再看看有没有分片文件
-	for i := 0; i < 10000; i++ {
-		block, err := LoadFBlockPart(blockHeight, "utxo", i)
-		if err == errors.New("noFile") {
-			break
-		}
-		if err == nil {
-			if err := idx.DoDelete(block); err != nil {
-				return fmt.Errorf("failed to delete block %d: %w", blockHeight, err)
-			}
-		}
+	if block == nil {
+		return fmt.Errorf("no rollback data for block %d", blockHeight)
 	}
-	for i := 0; i < 10000; i++ {
-		block, err := LoadFBlockPart(blockHeight, "spend", i)
-		if err == errors.New("noFile") {
-			break
-		}
-		if err == nil {
-			if err := idx.DoDelete(block); err != nil {
-				return fmt.Errorf("failed to delete block %d: %w", blockHeight, err)
-			}
-		}
+	if err := idx.DoDelete(block); err != nil {
+		return fmt.Errorf("failed to delete block %d: %w", blockHeight, err)
 	}
 	return nil
 }
+
+// buildRollbackBlockFromChain reconstructs the rollback block (UtxoData,
+// IncomeData, SpendData in the exact formats indexIncome/processSpend wrote)
+// from the block's transactions via the RPC client. Spend attribution
+// resolves each input outpoint against the utxoStore rows — parents inside
+// the rollback range must still be present, which HandleReorg guarantees by
+// rolling back newest-first — falling back to the node resolver for drifted
+// rows (and recording the canonical outpoint form, matching the fix that
+// keeps confirmed spend records under the public txid).
+func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, error) {
+	if idx == nil || idx.blockchainClient == nil {
+		return nil, fmt.Errorf("blockchain client not configured")
+	}
+	block, err := idx.blockchainClient.GetBlock(blockHeight)
+	if err != nil {
+		return nil, fmt.Errorf("fetch block %d: %w", blockHeight, err)
+	}
+	if block == nil {
+		return nil, fmt.Errorf("fetch block %d: nil block", blockHeight)
+	}
+	blockTimeStr := strconv.FormatInt(block.BlockTime, 10)
+
+	rb := &Block{
+		Height:     int(blockHeight),
+		BlockHash:  block.BlockHash,
+		BlockTime:  block.BlockTime,
+		UtxoData:   make(map[string][]string),
+		IncomeData: make(map[string][]string),
+		SpendData:  make(map[string][]string),
+	}
+
+	type inputRef struct {
+		point   string
+		spender string
+	}
+	var inputs []inputRef
+	for _, tx := range block.Transactions {
+		if tx == nil {
+			continue
+		}
+		for x, out := range tx.Outputs {
+			if out == nil {
+				continue
+			}
+			address := out.Address
+			if address == "" {
+				address = "errAddress"
+			}
+			// Same row formats as indexIncome so DoDelete's segment deletes
+			// and carrier cleanup match what was written at index time.
+			rb.UtxoData[tx.ID] = append(rb.UtxoData[tx.ID], common.ConcatBytesOptimized([]string{address, out.Amount, blockTimeStr, strconv.Itoa(x)}, "@"))
+			if address == "errAddress" {
+				continue
+			}
+			rb.IncomeData[address] = append(rb.IncomeData[address], common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x), out.Amount, blockTimeStr}, "@"))
+		}
+		for _, in := range tx.Inputs {
+			if in == nil || strings.HasPrefix(in.TxPoint, zeroTxid+":") {
+				continue // coinbase: nothing to un-spend
+			}
+			inputs = append(inputs, inputRef{point: in.TxPoint, spender: tx.ID})
+		}
+	}
+	if len(inputs) == 0 {
+		return rb, nil
+	}
+
+	// Attribute every spend to its owner address. DB first (parent rows are
+	// present thanks to newest-first rollback), node fallback for the rest.
+	pointTxMap := make(map[string]string, len(inputs))
+	allPoints := make([]string, 0, len(inputs))
+	for _, in := range inputs {
+		pointTxMap[in.point] = in.spender
+		allPoints = append(allPoints, in.point)
+	}
+	addressResult := make(map[string][]string, len(inputs)/2)
+	unresolved, err := idx.utxoStore.QueryUTXODetails(&allPoints)
+	if err != nil {
+		return nil, fmt.Errorf("resolve spend owners for block %d: %w", blockHeight, err)
+	}
+	resolvedPoints := make(map[string]struct{}, len(unresolved))
+	for outpoint, detail := range unresolved {
+		addressResult[detail.Address] = append(addressResult[detail.Address], outpoint)
+		resolvedPoints[outpoint] = struct{}{}
+	}
+	var unresolvedPoints []string
+	for _, point := range allPoints {
+		if _, ok := resolvedPoints[point]; !ok {
+			unresolvedPoints = append(unresolvedPoints, point)
+		}
+	}
+	var rewrites map[string]string
+	if len(unresolvedPoints) > 0 && idx.spendNodeResolver != nil {
+		// Deltas are discarded: DoDelete derives rollback deltas itself from
+		// the rebuilt IncomeData/SpendData below.
+		throwaway := make(map[string]confirmedBalanceDelta)
+		_, rewrites = idx.resolveUnresolvedSpendInputs(unresolvedPoints, addressResult, throwaway, blockHeight)
+	}
+	for address, points := range addressResult {
+		for _, point := range points {
+			outpoint := point
+			if canonical, ok := rewrites[point]; ok {
+				outpoint = canonical
+			}
+			rb.SpendData[address] = append(rb.SpendData[address], common.ConcatBytesOptimized([]string{outpoint, blockTimeStr, pointTxMap[point]}, "@"))
+		}
+	}
+	return rb, nil
+}
+
+// loadRollbackBlockFromFiles assembles the rollback block from the blockfile
+// archive (independent file plus utxo/spend shard parts), merged into one
+// Block so a single DoDelete dedups outpoints across parts.
+func loadRollbackBlockFromFiles(blockHeight int64) (*Block, error) {
+	merged := &Block{
+		Height:     int(blockHeight),
+		UtxoData:   make(map[string][]string),
+		IncomeData: make(map[string][]string),
+		SpendData:  make(map[string][]string),
+	}
+	found := false
+	appendPart := func(part *Block) {
+		found = true
+		if part == nil {
+			return
+		}
+		if part.BlockHash != "" && merged.BlockHash == "" {
+			merged.BlockHash = part.BlockHash
+			merged.BlockTime = part.BlockTime
+		}
+		for k, v := range part.UtxoData {
+			merged.UtxoData[k] = append(merged.UtxoData[k], v...)
+		}
+		for k, v := range part.IncomeData {
+			merged.IncomeData[k] = append(merged.IncomeData[k], v...)
+		}
+		for k, v := range part.SpendData {
+			merged.SpendData[k] = append(merged.SpendData[k], v...)
+		}
+	}
+	part, err := LoadFBlockPart(blockHeight, "", -1)
+	if err == nil {
+		appendPart(part)
+	} else if !errors.Is(err, ErrNoFile) {
+		return nil, fmt.Errorf("load blockfile archive: %w", err)
+	}
+	for _, partType := range []string{"utxo", "spend"} {
+		for i := 0; i < 10000; i++ {
+			part, err := LoadFBlockPart(blockHeight, partType, i)
+			if errors.Is(err, ErrNoFile) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("load blockfile archive part %s/%d: %w", partType, i, err)
+			}
+			appendPart(part)
+		}
+	}
+	if !found {
+		return nil, ErrNoFile
+	}
+	return merged, nil
+}
+
 func (idx *UTXOIndexer) DoDelete(block *Block) error {
 	var balanceDeltas map[string]confirmedBalanceDelta
 	if idx.balanceStore != nil {
@@ -179,9 +332,16 @@ func (idx *UTXOIndexer) DoDelete(block *Block) error {
 	}
 	return nil
 }
+
+// HandleReorg rolls back blocks [fromHeight, toHeight] newest-first: the
+// chain-rebuilt rollback needs the parent utxoStore rows of each block's
+// spends still present, and parents of block H live at heights < H, so
+// descending order keeps every parent resolvable until its own block is
+// processed.
 func (idx *UTXOIndexer) HandleReorg(fromHeight, toHeight int64, bcClient interface{}) error {
 	IsHandleReorg = true
-	for i := fromHeight; i <= toHeight; i++ {
+	defer func() { IsHandleReorg = false }()
+	for i := toHeight; i >= fromHeight; i-- {
 		if err := idx.DeleteDataByBlockHeight(i); err != nil {
 			return fmt.Errorf("failed to delete data for block %d: %w", i, err)
 		}
@@ -210,6 +370,5 @@ func (idx *UTXOIndexer) HandleReorg(fromHeight, toHeight int64, bcClient interfa
 		}
 	}
 
-	IsHandleReorg = false
 	return nil
 }
