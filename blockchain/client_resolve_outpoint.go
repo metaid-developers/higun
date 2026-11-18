@@ -1,7 +1,9 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
+	"strings"
 
 	"github.com/metaid/utxo_indexer/config"
 )
@@ -12,25 +14,47 @@ import (
 // later spends - the 2026-10 incident). Empty script addresses map to
 // "errAddress" to match the confirmed indexer's row convention.
 func (c *Client) ResolveOutpoint(txID string, index uint32) (string, int64, error) {
+	address, amount, _, err := c.ResolveOutpointCanonical(txID, index)
+	return address, amount, err
+}
+
+// ResolveOutpointCanonical resolves an outpoint's owner address and satoshi
+// amount and reports the parent transaction's canonical (public) txid — the
+// form confirmed income rows are keyed by. On MVC, wire inputs reference the
+// node txid while version>=10 transactions carry a distinct public txid, so
+// spend records must be written under the public outpoint for the history
+// paths (income/spend netting, bootstrap, tracked-row rebuild) to match the
+// pair. Canonicalization failure is non-fatal: the wire txid is kept and the
+// spend still lands (pre-canonical behavior).
+func (c *Client) ResolveOutpointCanonical(txID string, index uint32) (address string, amount int64, canonicalTxID string, err error) {
 	if c == nil || c.rpcClient == nil {
-		return "", 0, fmt.Errorf("rpc client not initialized")
+		return "", 0, "", fmt.Errorf("rpc client not initialized")
 	}
 	tx, err := c.GetRawTransaction(txID)
 	if err != nil {
-		return "", 0, err
+		return "", 0, "", err
 	}
 	msgTx := tx.MsgTx()
 	if int(index) >= len(msgTx.TxOut) {
-		return "", 0, fmt.Errorf("output index %d out of range for %s (%d outputs)", index, txID, len(msgTx.TxOut))
+		return "", 0, "", fmt.Errorf("output index %d out of range for %s (%d outputs)", index, txID, len(msgTx.TxOut))
 	}
 	out := msgTx.TxOut[index]
 	params := c.params
 	if params == nil {
 		params = config.GlobalNetwork
 	}
-	address := GetAddressFromScript("", out.PkScript, params, config.GlobalConfig.RPC.Chain)
+	address = GetAddressFromScript("", out.PkScript, params, config.GlobalConfig.RPC.Chain)
 	if address == "" {
 		address = "errAddress"
 	}
-	return address, out.Value, nil
+	canonicalTxID = txID
+	if c.cfg != nil && c.cfg.RPC.Chain == config.ChainMVC {
+		var buf bytes.Buffer
+		if serr := msgTx.Serialize(&buf); serr == nil {
+			if parsed, derr := DecodeRawTransaction(buf.Bytes()); derr == nil && parsed.TxID != "" {
+				canonicalTxID = strings.ToLower(parsed.TxID)
+			}
+		}
+	}
+	return address, out.Value, canonicalTxID, nil
 }
