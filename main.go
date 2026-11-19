@@ -311,7 +311,12 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	budget := config.ChooseMemoryBudget(cfg.MemoryGB, cfg.MemoryBudget)
 	config.ApplyGoMemoryLimit(budget)
 
-	syslogs.InitIndexerLogDB(cfg.DataDir + "/higun.db")
+	// Fail fast: syslogs backs reorg detection and error logs. Silently
+	// continuing (the old behavior) left reorg detection permanently blind
+	// and made the first query on the nil db panic the CheckReorg goroutine.
+	if err := syslogs.InitIndexerLogDB(cfg.DataDir + "/higun.db"); err != nil {
+		log.Fatalf("Failed to initialize indexer log database (reorg detection depends on it): %v", err)
+	}
 	config.GlobalConfig = cfg
 	config.GlobalNetwork, _ = cfg.GetChainParams()
 
