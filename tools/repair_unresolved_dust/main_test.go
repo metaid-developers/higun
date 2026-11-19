@@ -169,7 +169,7 @@ func TestScanValidatesDumpAgainstNode(t *testing.T) {
 		unknown: map[string]bool{"unknowntx": true},
 	}
 	candOut := filepath.Join(t.TempDir(), "candidates.json")
-	runScan(node, dumpOut, []string{addrA}, candOut)
+	runScan(node, dumpOut, []string{addrA}, candOut, false)
 
 	data, err := os.ReadFile(candOut)
 	if err != nil {
@@ -211,7 +211,7 @@ func TestScanCountsRPCErrorsWithoutCandidates(t *testing.T) {
 
 	node := &fakeNode{errs: map[string]error{"ethtx:1": errors.New("rpc timeout")}}
 	candOut := filepath.Join(t.TempDir(), "candidates.json")
-	runScan(node, dumpOut, []string{addrA}, candOut)
+	runScan(node, dumpOut, []string{addrA}, candOut, false)
 
 	data, err := os.ReadFile(candOut)
 	if err != nil {
