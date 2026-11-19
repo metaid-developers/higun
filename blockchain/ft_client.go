@@ -64,6 +64,16 @@ func (c *FtClient) GetBlockVerbose(hash *chainhash.Hash) (*btcjson.GetBlockVerbo
 	return c.rpcClient.GetBlockVerbose(hash)
 }
 
+// FindReorgHeight compares the last 500 logged block hashes against the
+// chain and returns (lastCommonHeight, divergedEndHeight); (-1, -1) when no
+// reorg is detected or the log db is unavailable. The FT/NFT apps use it for
+// their reorg monitor (the contract stores themselves cannot roll back).
+func (c *FtClient) FindReorgHeight() (int, int) {
+	return findReorgHeightWith(func(height int) (*chainhash.Hash, error) {
+		return c.GetBlockHash(int64(height))
+	})
+}
+
 func (c *FtClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	hash, err := c.rpcClient.GetBlockHash(height)
 	if err != nil {

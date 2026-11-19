@@ -592,13 +592,42 @@ func main() {
 		log.Println("mempool core started")
 	}
 
+	// Reorg monitor: the contract stores have no rollback, so indexing on
+	// the wrong chain permanently diverges (the root indexer rolls back; the
+	// contract indexers cannot). On detection, stop the sync loop — no
+	// further wrong-chain writes — and alert loudly; the operator reindexes
+	// the affected contract range and restarts.
+	reorgStopCh := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(10 * time.Minute):
+			}
+			if from, to := resources.bcClient.FindReorgHeight(); from > 0 {
+				log.Printf("REORG DETECTED [%d..%d]: FT contract stores have no rollback; stopping sync to prevent divergence. Reindex the affected contract range and restart.", from, to)
+				close(reorgStopCh)
+				return
+			}
+		}
+	}()
+	syncStopCh := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+		case <-reorgStopCh:
+		}
+		close(syncStopCh)
+	}()
+
 	// Use goroutine to start block sync
 	go func() {
 		for {
-			if err := resources.bcClient.SyncBlocks(idx, checkInterval, stopCh, firstSyncCompleted); err != nil {
+			if err := resources.bcClient.SyncBlocks(idx, checkInterval, syncStopCh, firstSyncCompleted); err != nil {
 				log.Printf("Failed to sync FT blocks: %v, retrying in 15 seconds...", err)
 				select {
-				case <-stopCh:
+				case <-syncStopCh:
 					return
 				case <-time.After(15 * time.Second):
 				}
