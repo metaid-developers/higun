@@ -246,7 +246,11 @@ func (s *Server) startMempoolCleaner() {
 // drag /balance away from reality (stuck negative unconfirmed balance).
 func (s *Server) startMempoolReconciler() {
 	reconcileInterval := 10 * time.Minute
-	staleAfter := time.Hour
+	// Silent mempool evictions (RBF replacement, mempoolexpiry, node
+	// restart) leave phantom unconfirmed rows until this sweep runs; a
+	// one-hour wrongness window on /balance was too long — 10 minutes
+	// balances freshness against the sweep's abort-on-fetch-failure safety.
+	staleAfter := 10 * time.Minute
 	for {
 		select {
 		case <-s.stopCh:

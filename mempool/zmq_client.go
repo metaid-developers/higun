@@ -33,6 +33,13 @@ type ZMQClient struct {
 
 	// Handler mapping, each topic corresponds to a handler function
 	handlers map[string]MessageHandler
+
+	// onReconnect fires after every re-connection (never after the first
+	// dial). Transactions announced during a disconnection gap are lost to
+	// ZMQ, so the callback re-ingests the node's current mempool to close
+	// the gap; without it, misses stayed missing until they confirmed.
+	onReconnect   func()
+	connectedOnce bool
 }
 
 // MessageHandler is the function type for handling ZMQ messages
@@ -75,6 +82,12 @@ func (c *ZMQClient) AddTopic(topic string, handler MessageHandler) {
 	c.handlers[topic] = handler
 }
 
+// SetReconnectCallback registers the function to run after every successful
+// re-connection (the first dial is excluded: startup already re-ingests).
+func (c *ZMQClient) SetReconnectCallback(fn func()) {
+	c.onReconnect = fn
+}
+
 // Start starts listening to ZMQ messages
 func (c *ZMQClient) Start() error {
 	if len(c.topics) == 0 {
@@ -109,14 +122,15 @@ func (c *ZMQClient) listen() {
 			log.Println("Received stop signal, ZMQ client is shutting down...")
 			return
 		default:
-			// Create a new socket
+			// Create a new socket. It must be closed on every exit path of
+			// this iteration: a loop-level defer (the old code) only ran
+			// when listen() returned and leaked one fd per reconnect until
+			// process shutdown.
 			socket := zmq4.NewSub(c.ctx)
-			defer socket.Close()
-
-			// Connect to ZMQ server
 			if err := socket.Dial(c.address); err != nil {
 				log.Printf("Failed to connect to ZMQ server: %v, will retry in %v",
 					err, c.reconnectInterval)
+				socket.Close()
 				time.Sleep(c.reconnectInterval)
 				continue
 			}
@@ -131,9 +145,16 @@ func (c *ZMQClient) listen() {
 			}
 
 			log.Printf("Successfully connected to ZMQ server: %s", c.address)
+			if c.onReconnect != nil && c.connectedOnce {
+				// Bounded re-ingest of the node's current mempool closes the
+				// gap left by transactions announced while disconnected.
+				go c.onReconnect()
+			}
+			c.connectedOnce = true
 
 			// Receive message loop
 			c.receiveMessages(socket)
+			socket.Close()
 
 			// If receiveMessages returns, the connection is broken or an error occurred, reconnect
 			log.Printf("ZMQ connection lost, will reconnect in %v second", config.GlobalConfig.ZmqReconnectInterval)
