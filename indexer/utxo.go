@@ -72,6 +72,10 @@ type UTXOIndexer struct {
 	// live indexing and the concurrent reorg-rollback goroutine.
 	balanceApplyMu sync.Mutex
 
+	// balancePatrol is set by StartBalancePatrol and surfaced via
+	// /balance/patrol/status.
+	balancePatrol *BalancePatrol
+
 	// balanceReplayGuard is armed at construction and consumed by the first
 	// non-reindex delta application: the block processed right after a
 	// restart may have had its deltas applied before the crash that lost the

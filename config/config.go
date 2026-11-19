@@ -97,6 +97,12 @@ type Config struct {
 	ZmqReconnectInterval    int      `yaml:"zmq_reconnect_interval"`
 	MemPoolCleanStartHeight int      `yaml:"mempool_clean_start_height"` // 已废弃: 现在自动判断，仅保留向后兼容
 	MaxTxPerBatch           int      `yaml:"max_tx_per_batch"`
+	// 余额巡检（balance patrol）：周期性抽样地址，用节点 UTXO 集验证
+	// 未花费候选，发现 /balance 与节点真值的漂移即告警（只读，不自动修复）
+	BalancePatrolEnabled         bool `yaml:"balance_patrol_enabled"`
+	BalancePatrolIntervalMinutes int  `yaml:"balance_patrol_interval_minutes"`
+	BalancePatrolAddresses       int  `yaml:"balance_patrol_addresses"`
+	BalancePatrolRPCBudget       int  `yaml:"balance_patrol_rpc_budget"`
 	// 破坏性管理端点(如 /blocks/reindex)的鉴权令牌:
 	// 留空 = 端点直接禁用(403)；设置后请求必须携带匹配的 X-Admin-Token 请求头
 	AdminToken string `yaml:"admin_token"`

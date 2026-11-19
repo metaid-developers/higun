@@ -14,6 +14,11 @@ cpu_cores: 1 # 4-core CPU
 memory_gb: 4 # 64GB memory
 high_perf: true # Prefer performance
 api_port: "3001"
+# 余额巡检：抽样地址用节点 UTXO 集验证未花费候选，漂移即告警（只读）
+balance_patrol_enabled: true
+balance_patrol_interval_minutes: 30
+balance_patrol_addresses: 20
+balance_patrol_rpc_budget: 30
 # 破坏性管理端点(如 /blocks/reindex)的鉴权令牌: 留空 = 端点禁用(403)
 # 设置后调用方必须携带 X-Admin-Token 请求头
 admin_token: ""

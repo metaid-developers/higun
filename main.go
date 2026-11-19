@@ -141,6 +141,14 @@ func main() {
 		}
 		log.Printf("Wallet Gateway enabled")
 	}
+	if cfg.BalancePatrolEnabled {
+		interval := time.Duration(cfg.BalancePatrolIntervalMinutes) * time.Minute
+		if _, err := idx.StartBalancePatrol(interval, cfg.BalancePatrolAddresses, cfg.BalancePatrolRPCBudget); err != nil {
+			log.Printf("[BalancePatrol] disabled: %v", err)
+		} else {
+			log.Printf("[BalancePatrol] enabled: interval=%v addresses=%d rpc_budget=%d", interval, cfg.BalancePatrolAddresses, cfg.BalancePatrolRPCBudget)
+		}
+	}
 	log.Printf("Starting UTXO indexer API, port: %s", cfg.APIPort)
 	blockindexer.SetRouter(ApiServer)
 	go ApiServer.Start(fmt.Sprintf(":%s", cfg.APIPort))
