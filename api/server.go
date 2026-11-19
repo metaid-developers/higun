@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/common"
+	"github.com/metaid/utxo_indexer/config"
 	"github.com/metaid/utxo_indexer/indexer"
 	"github.com/metaid/utxo_indexer/inscription"
 	"github.com/metaid/utxo_indexer/mempool"
@@ -357,8 +359,40 @@ func (s *Server) rebuildMempool(c *gin.Context) {
 	})
 }
 
+// authorizeAdmin gates destructive admin endpoints. reindexBlocks can wipe
+// the confirmed history stores (address/spend/balance/rank) with
+// ?reset=true, so it must never be callable by anyone who can reach the API
+// port. With admin_token unset in config the endpoint is disabled entirely;
+// with it set, the request must carry a matching X-Admin-Token header
+// (constant-time comparison).
+func (s *Server) authorizeAdmin(c *gin.Context) bool {
+	token := ""
+	if config.GlobalConfig != nil {
+		token = strings.TrimSpace(config.GlobalConfig.AdminToken)
+	}
+	if token == "" {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"error":   "admin endpoint disabled: set admin_token in config.yaml to enable",
+		})
+		return false
+	}
+	provided := c.GetHeader("X-Admin-Token")
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"error":   "invalid or missing X-Admin-Token header",
+		})
+		return false
+	}
+	return true
+}
+
 // reindexBlocks reindexes blocks in the specified range
 func (s *Server) reindexBlocks(c *gin.Context) {
+	if !s.authorizeAdmin(c) {
+		return
+	}
 	// Check if blockchain client is configured
 	if s.bcClient == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{

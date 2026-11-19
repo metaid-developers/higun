@@ -63,11 +63,18 @@ func SaveFBlockPart(block *FBlock, partType string, partIndex int) error {
 	return nil
 }
 
+// ErrNoFile reports that no archived blockfile exists for the requested
+// height/part. Callers must compare with errors.Is — a fresh errors.New with
+// the same text never matches (the old `err == errors.New("noFile")` check
+// was always false, so missing parts were indistinguishable from load
+// failures).
+var ErrNoFile = errors.New("noFile")
+
 // LoadFBlock 从文件加载、解压并反序列化一个区块
 func LoadFBlockPart(height int64, partType string, partIndex int) (*Block, error) {
 	filePath := GetBlockFilePath(height, partType, partIndex)
 	if _, err := os.Stat(filePath); err != nil {
-		return nil, errors.New("noFile")
+		return nil, ErrNoFile
 	}
 	// 1. 读取压缩文件
 	compressedData, err := os.ReadFile(filePath)

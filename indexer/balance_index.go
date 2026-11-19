@@ -403,6 +403,19 @@ func (i *UTXOIndexer) updateConfirmedBalanceIndexes(deltas map[string]confirmedB
 		}
 		return nil
 	}
+	// Startup replay guard (one-shot): the block processed right after a
+	// restart may have had its deltas committed before the crash that lost
+	// the last_indexed_height update, and replaying it would re-apply the
+	// income deltas and inflate balances (positive drift never trips the
+	// negative-state recovery). Rebuild the touched addresses from history
+	// instead — history writes are idempotent, so this is always correct.
+	if i.balanceReplayGuard.CompareAndSwap(true, false) {
+		log.Printf("[BalanceIndex] first delta application after startup: rebuilding touched addresses from history (replay guard)")
+		if err := i.rebuildTouchedConfirmedBalanceIndexesFromHistory(deltas); err != nil {
+			return fmt.Errorf("rebuild touched confirmed balance indexes (replay guard): %w", err)
+		}
+		return nil
+	}
 	if err := i.applyConfirmedBalanceDeltas(deltas); err != nil {
 		var negativeStateErr *negativeConfirmedBalanceStateError
 		if errors.As(err, &negativeStateErr) {

@@ -68,6 +68,13 @@ type UTXOIndexer struct {
 	reindexBalanceMu   sync.Mutex
 	reindexDeltas      map[string]confirmedBalanceDelta
 
+	// balanceReplayGuard is armed at construction and consumed by the first
+	// non-reindex delta application: the block processed right after a
+	// restart may have had its deltas applied before the crash that lost the
+	// last_indexed_height update, so its balances must be rebuilt from
+	// history (idempotent) instead of re-applying deltas (double-counting).
+	balanceReplayGuard atomic.Bool
+
 	// Error and diagnostics counters
 	memParseErrors        int64 // count of memUTXO parse failures (Fix 3)
 	unresolvedDBPoints    int64 // count of dbQueryPoints not found in dbResult (Fix 4)
@@ -93,7 +100,7 @@ func NewUTXOIndexer(params config.IndexerParams, utxoStore, addressStore *storag
 	if maxCount <= 0 {
 		maxCount = 3000000 // Default: 3M (~480MB)
 	}
-	return &UTXOIndexer{
+	idx := &UTXOIndexer{
 		params:          params,
 		utxoStore:       utxoStore,
 		addressStore:    addressStore,
@@ -101,6 +108,22 @@ func NewUTXOIndexer(params config.IndexerParams, utxoStore, addressStore *storag
 		spendStore:      spendStore,
 		memUTXOMaxCount: maxCount,
 	}
+	// The first block indexed after this process starts may have already had
+	// its balance deltas applied before the previous run died; route it
+	// through the idempotent history rebuild (see balanceReplayGuard).
+	idx.balanceReplayGuard.Store(true)
+	return idx
+}
+
+// ArmBalanceReplayGuard enables the one-shot post-restart guard that routes
+// the next non-reindex delta application through a history rebuild instead
+// of incremental deltas. Called at construction time; see
+// balanceReplayGuard.
+func (i *UTXOIndexer) ArmBalanceReplayGuard() {
+	if i == nil {
+		return
+	}
+	i.balanceReplayGuard.Store(true)
 }
 
 func (i *UTXOIndexer) SetBalanceStores(balanceStore, rankStore *storage.PebbleStore) {
@@ -973,6 +996,29 @@ func (i *UTXOIndexer) GetCarrierEntries(outpoints []string) map[string][]inscrip
 	return res
 }
 
+// buildSpendRecordSegments converts resolved spend points into (a) mempool
+// spend delete keys — "address_outpoint_" so the record-key prefix
+// "address_outpoint_<ts>" matches exactly and sibling vouts (P:1 vs P:10) are
+// never caught by the prefix scan — and (b) spendStore record segments
+// "outpoint@blockTime@spendingTxID", substituting the canonical (public-txid)
+// outpoint for points resolved through ConfirmedSpendCanonicalizer so the
+// record matches how the income rows are keyed.
+func buildSpendRecordSegments(addressResult map[string][]string, pointTxMap map[string]string, canonicalRewrites map[string]string, blockTimeStr string) (deleteKeys []string, spendRows map[string][]string) {
+	spendRows = make(map[string][]string, len(addressResult))
+	for k, v := range addressResult {
+		for idx := range v {
+			outpoint := v[idx]
+			deleteKeys = append(deleteKeys, common.ConcatBytesOptimized([]string{k, outpoint, ""}, "_"))
+			recordPoint := outpoint
+			if canonical, ok := canonicalRewrites[outpoint]; ok {
+				recordPoint = canonical
+			}
+			spendRows[k] = append(spendRows[k], common.ConcatBytesOptimized([]string{recordPoint, blockTimeStr, pointTxMap[outpoint]}, "@"))
+		}
+	}
+	return deleteKeys, spendRows
+}
+
 func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr string, balanceDeltas map[string]confirmedBalanceDelta, reindex bool) (cnt int, err error) {
 	workers = config.GlobalConfig.Workers
 	batchSize = config.GlobalConfig.BatchSize
@@ -1021,6 +1067,10 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 		// Step 1: Check memory cache first (优化：减少字符串操作)
 		addressResult := make(map[string][]string, len(batchPoints)/4) // 预分配
 		dbQueryPoints := make([]string, 0, len(batchPoints)/2)         // 预估50%命中率
+		// canonicalRewrites maps a wire outpoint (node txid) to the public-txid
+		// form used by confirmed income rows; spend records are written under
+		// the canonical form so history-based balance netting can match pairs.
+		var canonicalRewrites map[string]string
 
 		for _, point := range batchPoints {
 			if value, ok := i.memUTXO.Load(point); ok {
@@ -1104,8 +1154,15 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 				// reindex runs skip it: rows are rebuilt from block data there
 				// and a full replay would flood the node with RPCs.
 				if !reindex {
-					if fallbackResolved := i.resolveUnresolvedSpendInputs(unresolvedPoints, addressResult, balanceDeltas, int64(block.Height)); fallbackResolved > 0 {
+					fallbackResolved, rewrites := i.resolveUnresolvedSpendInputs(unresolvedPoints, addressResult, balanceDeltas, int64(block.Height))
+					if fallbackResolved > 0 {
 						unresolvedCount -= fallbackResolved
+					}
+					for orig, canonical := range rewrites {
+						if canonicalRewrites == nil {
+							canonicalRewrites = make(map[string]string, len(rewrites))
+						}
+						canonicalRewrites[orig] = canonical
 					}
 				}
 			}
@@ -1113,25 +1170,17 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 		dbQueryTime := time.Since(tDbQuery)
 		queryTime := time.Since(tQuery)
 		//add time
-		for k, v := range addressResult {
-			for idx := range v {
-				outpoint := v[idx]
-				deleteKeys = append(deleteKeys, common.ConcatBytesOptimized([]string{k, outpoint}, "_"))
-				spendingTxID := pointTxMap[outpoint]
-				v[idx] = common.ConcatBytesOptimized([]string{outpoint, blockTimeStr, spendingTxID}, "@")
-			}
-			addressResult[k] = v
-		}
+		deleteKeys, spendRows := buildSpendRecordSegments(addressResult, pointTxMap, canonicalRewrites, blockTimeStr)
 		//log.Printf(">>>[processSpend] finish QueryUTXOAddresses")
 		// 只在BlockFilesEnabled时才累积到allBlock（避免内存泄露）
 		if config.GlobalConfig.BlockFilesEnabled {
-			for k, v := range addressResult {
+			for k, v := range spendRows {
 				allBlock.SpendData[k] = append(allBlock.SpendData[k], v...)
 			}
 		}
 		// Process results for current batch
 		//workers := 1
-		if err := i.spendStore.BulkMergeMapConcurrent(&addressResult, workers); err != nil {
+		if err := i.spendStore.BulkMergeMapConcurrent(&spendRows, workers); err != nil {
 			errMsg := syslogs.ErrLog{
 				Height:       block.Height,
 				BlockHash:    block.BlockHash,

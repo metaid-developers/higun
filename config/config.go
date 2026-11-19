@@ -97,6 +97,9 @@ type Config struct {
 	ZmqReconnectInterval    int      `yaml:"zmq_reconnect_interval"`
 	MemPoolCleanStartHeight int      `yaml:"mempool_clean_start_height"` // 已废弃: 现在自动判断，仅保留向后兼容
 	MaxTxPerBatch           int      `yaml:"max_tx_per_batch"`
+	// 破坏性管理端点(如 /blocks/reindex)的鉴权令牌:
+	// 留空 = 端点直接禁用(403)；设置后请求必须携带匹配的 X-Admin-Token 请求头
+	AdminToken string `yaml:"admin_token"`
 	// 大区块处理策略:区块体积(字节)超过此阈值时，改用逐笔TX拉取模式，避免整块加载导致OOM
 	// 默认 209715200 = 200MB；BTC/DOGE 永远不会触发（它们的块上限远小于此值）
 	// 启用此功能要求节点已开启 txindex=1

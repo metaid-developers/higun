@@ -429,7 +429,12 @@ func (m *MempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.Utxo, spendT
 		if err != nil {
 			continue
 		}
-		delKey := common.ConcatBytesOptimized([]string{address, txid}, "_")
+		// Trailing separator keeps the prefix scan on this exact outpoint's
+		// records: a bare "addr_P:1" prefix also matched P:10/P:11 spend
+		// records of sibling outputs that are still live in the mempool, so
+		// confirming one tx silently erased a sibling tx's spend record and
+		// inflated its unconfirmed balance (reconciler cannot restore it).
+		delKey := common.ConcatBytesOptimized([]string{address, txid, ""}, "_")
 		err = m.MempoolSpendDB.DeleteMempolRecordByPreKey(delKey)
 		if err != nil {
 			log.Printf("Failed to delete mempool spend record %s: %v", txid, err)
