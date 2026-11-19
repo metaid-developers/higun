@@ -60,7 +60,18 @@ type candidate struct {
 	Vout      int    `json:"vout"`
 	Amount    int64  `json:"amount_satoshi"`
 	BlockTime int64  `json:"block_time"`
+	// Kind "spent" = the node's UTXO set reports the outpoint spent (spender
+	// unknown). Kind "tx_unknown" = the node does not know the transaction at
+	// all (pollution rows with garbage txids) — never a live UTXO (gettxout
+	// reads the UTXO set without needing txindex), so netting it out with a
+	// marker record is numerically safe.
+	Kind string `json:"kind"`
 }
+
+const (
+	kindSpent     = "spent"
+	kindTxUnknown = "tx_unknown"
+)
 
 type addressDump struct {
 	Address      string      `json:"address"`
@@ -235,22 +246,23 @@ func rpcAmountToSatoshi(decimal string) (int64, error) {
 
 func main() {
 	var (
-		addresses  = flag.String("addresses", "", "comma-separated addresses to repair")
-		dataDir    = flag.String("data-dir", "data", "Pebble data directory")
-		shardCount = flag.Int("shards", 4, "Pebble shard count (must match the indexer config)")
-		cpuCores   = flag.Int("cpu", 1, "CPU cores for storage tuning")
-		memoryGB   = flag.Int("memory", 2, "memory GB for storage tuning")
-		mode       = flag.String("mode", "dump", "dump (offline, indexer stopped) | scan (online, read-only) | apply (offline, indexer stopped)")
-		outFile    = flag.String("out", "", "dump/scan output file")
-		inFile     = flag.String("in", "", "scan/apply input file")
-		rpcHost    = flag.String("rpc-host", "172.31.168.214", "node RPC host")
-		rpcPort    = flag.String("rpc-port", "9882", "node RPC port")
-		rpcUser    = flag.String("rpc-user", "", "node RPC user")
-		rpcPass    = flag.String("rpc-pass", "", "node RPC password")
-		rps        = flag.Int("rps", 100, "max node RPC requests per second")
-		marker     = flag.String("marker", markerDefault, "spender marker written into spend records")
-		verifyLim  = flag.Int("verify-limit", 3, "spot-verify first N candidates per address on apply")
-		dryRun     = flag.Bool("dry-run", false, "apply: report what would be written without writing")
+		addresses      = flag.String("addresses", "", "comma-separated addresses to repair")
+		dataDir        = flag.String("data-dir", "data", "Pebble data directory")
+		shardCount     = flag.Int("shards", 4, "Pebble shard count (must match the indexer config)")
+		cpuCores       = flag.Int("cpu", 1, "CPU cores for storage tuning")
+		memoryGB       = flag.Int("memory", 2, "memory GB for storage tuning")
+		mode           = flag.String("mode", "dump", "dump (offline, indexer stopped) | scan (online, read-only) | apply (offline, indexer stopped)")
+		outFile        = flag.String("out", "", "dump/scan output file")
+		inFile         = flag.String("in", "", "scan/apply input file")
+		rpcHost        = flag.String("rpc-host", "172.31.168.214", "node RPC host")
+		rpcPort        = flag.String("rpc-port", "9882", "node RPC port")
+		rpcUser        = flag.String("rpc-user", "", "node RPC user")
+		rpcPass        = flag.String("rpc-pass", "", "node RPC password")
+		rps            = flag.Int("rps", 100, "max node RPC requests per second")
+		marker         = flag.String("marker", markerDefault, "spender marker written into spend records")
+		verifyLim      = flag.Int("verify-limit", 3, "spot-verify first N candidates per address on apply")
+		includeUnknown = flag.Bool("include-unknown", false, "scan: also net out pre-candidates whose tx is unknown to the node (pollution rows — provably not live UTXOs)")
+		dryRun         = flag.Bool("dry-run", false, "apply: report what would be written without writing")
 	)
 	flag.Parse()
 
@@ -284,7 +296,7 @@ func main() {
 			log.Fatalf("-rpc-user/-rpc-pass are required")
 		}
 		node := newRPCNodeClient(*rpcHost, *rpcPort, *rpcUser, *rpcPass, *rps)
-		runScan(node, *inFile, targets, *outFile)
+		runScan(node, *inFile, targets, *outFile, *includeUnknown)
 	case "apply":
 		if *inFile == "" {
 			*inFile = "candidates.json"
@@ -445,7 +457,7 @@ func runDump(params config.IndexerParams, dataDir string, shardCount int, target
 
 // runScan (online) validates pre-candidates from the dump against the node.
 // No store access — safe while the indexer runs.
-func runScan(node nodeClient, inFile string, targets []string, outFile string) {
+func runScan(node nodeClient, inFile string, targets []string, outFile string, includeUnknown bool) {
 	data, err := os.ReadFile(inFile)
 	if err != nil {
 		log.Fatalf("read dump file: %v", err)
@@ -485,13 +497,28 @@ func runScan(node nodeClient, inFile string, targets []string, outFile string) {
 			}
 			if !txKnown {
 				st.Anomalies++
-				if st.Anomalies <= 10 || st.Anomalies%200 == 0 {
-					log.Printf("anomaly %s %s: tx unknown to node; not provably spent, skipped", ad.Address, pc.Outpoint)
+				if includeUnknown {
+					// provably not a live UTXO: net it out with a marker
+					// record too (pc.NodeTxID resolved at dump time)
+					unknown := pc
+					unknown.Kind = kindTxUnknown
+					st.Candidates++
+					cands = append(cands, unknown)
+					if st.Candidates%2000 == 0 {
+						log.Printf("%s: progress %d/%d pre-candidates (candidates=%d unspent=%d unknown=%d rpcerr=%d)",
+							ad.Address, i+1, len(ad.PreCands), st.Candidates, st.UnspentReal, st.Anomalies, st.RPCErrors)
+					}
+				} else {
+					if st.Anomalies <= 10 || st.Anomalies%200 == 0 {
+						log.Printf("anomaly %s %s: tx unknown to node; not provably spent, skipped", ad.Address, pc.Outpoint)
+					}
 				}
 				continue
 			}
 			st.Candidates++
-			cands = append(cands, pc)
+			spent := pc
+			spent.Kind = kindSpent
+			cands = append(cands, spent)
 			if (i+1)%2000 == 0 {
 				log.Printf("%s: progress %d/%d pre-candidates (candidates=%d unspent=%d anomalies=%d rpcerr=%d)",
 					ad.Address, i+1, len(ad.PreCands), st.Candidates, st.UnspentReal, st.Anomalies, st.RPCErrors)

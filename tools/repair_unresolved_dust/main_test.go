@@ -226,6 +226,46 @@ func TestScanCountsRPCErrorsWithoutCandidates(t *testing.T) {
 	}
 }
 
+func TestScanIncludeUnknownNetsPollutionRows(t *testing.T) {
+	env := newRepairTestEnv(t)
+	seedStandardCase(t, env)
+	env.close()
+
+	dumpOut := filepath.Join(t.TempDir(), "dump.json")
+	runDump(env.params, env.dataDir, 1, []string{addrA}, dumpOut)
+
+	node := &fakeNode{
+		spent:   map[string]bool{"spenttx:1": true, nodeAliased + ":0": true},
+		live:    map[string]int64{"livetx:1": 300},
+		unknown: map[string]bool{"unknowntx": true},
+	}
+	candOut := filepath.Join(t.TempDir(), "candidates.json")
+	runScan(node, dumpOut, []string{addrA}, candOut, true)
+
+	data, err := os.ReadFile(candOut)
+	if err != nil {
+		t.Fatalf("read scan report: %v", err)
+	}
+	var report scanReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("parse scan report: %v", err)
+	}
+	if report.Addresses[0].Anomalies != 1 {
+		t.Fatalf("expected 1 tx-unknown counted, got %+v", report.Addresses[0])
+	}
+	got := map[string]candidate{}
+	for _, c := range report.Candidates {
+		got[c.Outpoint] = c
+	}
+	u, ok := got["unknowntx:1"]
+	if !ok || u.Kind != kindTxUnknown {
+		t.Fatalf("expected tx_unknown candidate for unknowntx:1, got %+v", u)
+	}
+	if s, ok := got["spenttx:1"]; !ok || s.Kind != kindSpent {
+		t.Fatalf("expected spent candidate, got %+v", s)
+	}
+}
+
 func TestWriteSpendRecordsIdempotent(t *testing.T) {
 	env := newRepairTestEnv(t)
 	existing := "oldtx:5@1700000000@1Spender"
