@@ -252,6 +252,12 @@ func (i *ContractFtIndexer) GetFtBalance(address, codeHash, genesis string) (bal
 
 	// Get spent FT UTXOs
 	spendData, _, err := i.addressFtSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.addressFtSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -533,6 +539,12 @@ func (i *ContractFtIndexer) GetFtUTXOs(address, codeHash, genesis string) (utxos
 
 	// Get spent FT UTXOs
 	spendData, _, err := i.addressFtSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.addressFtSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -1780,6 +1792,12 @@ func (i *ContractFtIndexer) GetFtGenesis(codeHash, genesis string) (*FtGenesisIn
 		// Get spent UTXOs for issue address
 		spendMap := make(map[string]struct{})
 		spendData, _, err := i.addressFtSpendStore.GetWithShard([]byte(issueAddress))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.addressFtSpendStore: %w", err)
+	}
 		if err == nil {
 			for _, spendValue := range strings.Split(string(spendData), ",") {
 				if spendValue == "" {
@@ -3266,6 +3284,12 @@ func (i *ContractFtIndexer) GetDbAddressHistory(address, codeHash, genesis strin
 			} else if txType == "outcome" {
 				// For outcome: check addressFtSpendStore for transactions where usedTxId matches txId
 				spendData, _, err := i.addressFtSpendStore.GetWithShard([]byte(address))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.addressFtSpendStore: %w", err)
+	}
 				if err == nil {
 					// Format: txid@index@codeHash@genesis@sensibleId@amount@value@height@usedTxId,...
 					spendParts := strings.Split(string(spendData), ",")
