@@ -434,6 +434,14 @@ func (c *Client) getTxOut(txID string, index uint32) (*getTxOutResult, error) {
 	if c.cfg.RPC.Host == "" || c.cfg.RPC.Port == "" {
 		return nil, fmt.Errorf("rpc host or port not configured")
 	}
+	// MVC aliased txs: confirmed income rows and caller-supplied txids use
+	// the public txid, but the node only knows the node txid. Querying the
+	// public form returns null — indistinguishable from "spent" — so every
+	// /utxos validation dropped live aliased-parent UTXOs (undercounting).
+	// Resolve public->node first; non-aliased txids pass through unchanged.
+	if aliasTxID, ok, err := c.resolveMVCTxIDAlias(strings.ToLower(strings.TrimSpace(txID))); err == nil && ok {
+		txID = aliasTxID
+	}
 	if _, err := chainhash.NewHashFromStr(txID); err != nil {
 		return nil, fmt.Errorf("invalid txid %s: %w", txID, err)
 	}
