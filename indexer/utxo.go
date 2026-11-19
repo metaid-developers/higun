@@ -68,6 +68,10 @@ type UTXOIndexer struct {
 	reindexBalanceMu   sync.Mutex
 	reindexDeltas      map[string]confirmedBalanceDelta
 
+	// balanceApplyMu serializes confirmed balance delta application between
+	// live indexing and the concurrent reorg-rollback goroutine.
+	balanceApplyMu sync.Mutex
+
 	// balanceReplayGuard is armed at construction and consumed by the first
 	// non-reindex delta application: the block processed right after a
 	// restart may have had its deltas applied before the crash that lost the

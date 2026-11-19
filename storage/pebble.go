@@ -2135,11 +2135,14 @@ func (s *PebbleStore) QueryUTXODetails(outpoints *[]string) (map[string]UTXODeta
 		final[item.key] = item.detail
 	}
 
+	// Fail loudly on shard read errors: a partial result treats the missing
+	// outpoints as "unresolved", which mints phantom confirmed balances in
+	// processSpend and drops reorg re-credits in DoDelete. All callers retry
+	// idempotently (merger dedup + startup replay guard), so an error is
+	// always recoverable; a silent partial read is not.
 	select {
 	case err := <-errCh:
-		if len(final) == 0 {
-			return nil, err
-		}
+		return nil, err
 	default:
 	}
 	return final, nil
