@@ -11,20 +11,21 @@
 // per-outpoint full-chain scan; income history stays intact and a later
 // verified record can supersede the marker.
 //
-// Modes:
+// The Pebble stores are exclusively locked by the running indexer, so the
+// tool works in three phases with only two short offline windows:
 //
-//	scan (online, read-only)  — enumerate candidates per address, verifying
-//	                            each against the node, write -out JSON. Safe
-//	                            while the indexer is up; requests rate-limited.
-//	apply (offline)           — consume the scan file, spot-verify, write the
-//	                            spend records and clear balance rows. Run with
-//	                            the indexer STOPPED (whole-row read-modify-write
-//	                            races live indexing otherwise).
-//
-// Node methods: gettxout (spentness; null result = spent) and
-// getrawtransaction (distinguishes "spent" from "tx unknown" — unknown txs
-// are reported as anomalies and skipped, never written). MVC public txids are
-// resolved to node txids via the tx_alias meta map before every call.
+//	dump  (offline, indexer stopped, ~1min) — reads the income/spend rows of
+//	       the target addresses, computes pre-candidates (income entries not
+//	       covered by the spend row) and resolves MVC public->node txids via
+//	       the tx_alias meta map. Writes dump.json. No node RPC.
+//	scan  (online, read-only, hours)        — validates every pre-candidate
+//	       against the node (gettxout null + getrawtransaction existence
+//	       check separates "spent" from "tx unknown"; unknown txs are
+//	       anomalies, never written). Writes candidates.json. Rate-limited.
+//	apply (offline, indexer stopped, ~1min) — consumes candidates.json,
+//	       spot-verifies against the node, writes marker spender records
+//	       (outpoint@blockTime@marker), skips candidates the indexer covered
+//	       since the scan, and clears the tracked balance rows.
 package main
 
 import (
@@ -46,29 +47,44 @@ import (
 )
 
 const markerDefault = "unresolved-repair"
+const aliasPrefix = "tx_alias:"
 
 // candidate is one income entry the node reports as spent but the local spend
-// row does not cover. Amount/BlockTime come from the income segment; the
-// spend record written on apply is "outpoint@blockTime@marker".
+// row does not cover. Outpoint keeps the public txid form (matching income
+// rows); NodeTxID is the alias-resolved form for node RPCs.
 type candidate struct {
 	Address   string `json:"address"`
 	Outpoint  string `json:"outpoint"` // public txid form, matches income rows
 	TxID      string `json:"tx_id"`
+	NodeTxID  string `json:"node_tx_id"`
 	Vout      int    `json:"vout"`
 	Amount    int64  `json:"amount_satoshi"`
 	BlockTime int64  `json:"block_time"`
 }
 
+type addressDump struct {
+	Address      string      `json:"address"`
+	IncomeCount  int         `json:"income_count"`
+	SpendKnown   int         `json:"spend_known"`
+	PreCands     []candidate `json:"pre_candidates"`
+	AnomaliesLoc []string    `json:"anomalies_local"`
+}
+
+type dumpFile struct {
+	GeneratedAt int64         `json:"generated_at"`
+	Addresses   []addressDump `json:"addresses"`
+}
+
 type scanReport struct {
 	GeneratedAt int64             `json:"generated_at"`
+	SourceDump  string            `json:"source_dump"`
 	Addresses   []addressScanStat `json:"addresses"`
 	Candidates  []candidate       `json:"candidates"`
 }
 
 type addressScanStat struct {
 	Address     string `json:"address"`
-	IncomeCount int    `json:"income_count"`
-	SpentKnown  int    `json:"spent_known"`
+	PreCands    int    `json:"pre_candidates"`
 	UnspentReal int    `json:"unspent_real"`
 	Candidates  int    `json:"candidates"`
 	Anomalies   int    `json:"anomalies"`
@@ -81,14 +97,7 @@ type scanAnomaly struct {
 	Reason   string `json:"reason"`
 }
 
-type scanResult struct {
-	stats     addressScanStat
-	cands     []candidate
-	anomalies []scanAnomaly
-}
-
-// nodeClient is the spentness oracle (gettxout + getrawtransaction), with MVC
-// public->node txid alias resolution handled by the caller.
+// nodeClient is the spentness oracle (gettxout + getrawtransaction).
 type nodeClient interface {
 	// utxoSpent reports whether the outpoint is spent on the current node
 	// UTXO set. found=false with txKnown=true means spent; found=false with
@@ -111,7 +120,7 @@ func newRPCNodeClient(host, port, user, password string, rps int) *rpcNodeClient
 		tokens:   make(chan struct{}, 1),
 	}
 	if rps <= 0 {
-		rps = 50
+		rps = 100
 	}
 	go func() {
 		t := time.NewTicker(time.Second / time.Duration(rps))
@@ -231,14 +240,14 @@ func main() {
 		shardCount = flag.Int("shards", 4, "Pebble shard count (must match the indexer config)")
 		cpuCores   = flag.Int("cpu", 1, "CPU cores for storage tuning")
 		memoryGB   = flag.Int("memory", 2, "memory GB for storage tuning")
-		mode       = flag.String("mode", "scan", "scan (online, read-only) | apply (offline, indexer stopped)")
-		outFile    = flag.String("out", "candidates.json", "scan output file")
-		inFile     = flag.String("in", "candidates.json", "apply input file")
+		mode       = flag.String("mode", "dump", "dump (offline, indexer stopped) | scan (online, read-only) | apply (offline, indexer stopped)")
+		outFile    = flag.String("out", "", "dump/scan output file")
+		inFile     = flag.String("in", "", "scan/apply input file")
 		rpcHost    = flag.String("rpc-host", "172.31.168.214", "node RPC host")
 		rpcPort    = flag.String("rpc-port", "9882", "node RPC port")
 		rpcUser    = flag.String("rpc-user", "", "node RPC user")
 		rpcPass    = flag.String("rpc-pass", "", "node RPC password")
-		rps        = flag.Int("rps", 50, "max node RPC requests per second")
+		rps        = flag.Int("rps", 100, "max node RPC requests per second")
 		marker     = flag.String("marker", markerDefault, "spender marker written into spend records")
 		verifyLim  = flag.Int("verify-limit", 3, "spot-verify first N candidates per address on apply")
 		dryRun     = flag.Bool("dry-run", false, "apply: report what would be written without writing")
@@ -256,45 +265,37 @@ func main() {
 	params := config.AutoConfigure(config.SystemResources{
 		CPUCores: *cpuCores, MemoryGB: *memoryGB, ShardCount: *shardCount, HighPerf: false,
 	})
-
-	addressStore, err := storage.NewPebbleStore(params, *dataDir, storage.StoreTypeIncome, *shardCount)
-	if err != nil {
-		log.Fatalf("open income store: %v", err)
-	}
-	defer addressStore.Close()
-	spendStore, err := storage.NewPebbleStore(params, *dataDir, storage.StoreTypeSpend, *shardCount)
-	if err != nil {
-		log.Fatalf("open spend store: %v", err)
-	}
-	defer spendStore.Close()
-	metaStore, err := storage.NewMetaStore(*dataDir)
-	if err != nil {
-		log.Fatalf("open meta store: %v", err)
-	}
-	defer metaStore.Close()
-
-	node := newRPCNodeClient(*rpcHost, *rpcPort, *rpcUser, *rpcPass, *rps)
 	targets := splitAddresses(*addresses)
 
 	switch *mode {
+	case "dump":
+		if *outFile == "" {
+			*outFile = "dump.json"
+		}
+		runDump(params, *dataDir, *shardCount, targets, *outFile)
 	case "scan":
-		report := runScan(addressStore, spendStore, metaStore, node, targets)
-		data, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			log.Fatalf("marshal scan report: %v", err)
+		if *inFile == "" {
+			*inFile = "dump.json"
 		}
-		if err := os.WriteFile(*outFile, data, 0644); err != nil {
-			log.Fatalf("write scan report: %v", err)
+		if *outFile == "" {
+			*outFile = "candidates.json"
 		}
-		for _, st := range report.Addresses {
-			log.Printf("scan %s: income=%d known_spent=%d real_unspent=%d candidates=%d anomalies=%d rpc_errors=%d",
-				st.Address, st.IncomeCount, st.SpentKnown, st.UnspentReal, st.Candidates, st.Anomalies, st.RPCErrors)
+		if *rpcUser == "" || *rpcPass == "" {
+			log.Fatalf("-rpc-user/-rpc-pass are required")
 		}
-		log.Printf("scan complete: %d candidates -> %s", len(report.Candidates), *outFile)
+		node := newRPCNodeClient(*rpcHost, *rpcPort, *rpcUser, *rpcPass, *rps)
+		runScan(node, *inFile, targets, *outFile)
 	case "apply":
-		runApply(spendStore, metaStore, params, *dataDir, *shardCount, node, *inFile, targets, *marker, *verifyLim, *dryRun)
+		if *inFile == "" {
+			*inFile = "candidates.json"
+		}
+		if *rpcUser == "" || *rpcPass == "" {
+			log.Fatalf("-rpc-user/-rpc-pass are required")
+		}
+		node := newRPCNodeClient(*rpcHost, *rpcPort, *rpcUser, *rpcPass, *rps)
+		runApply(params, *dataDir, *shardCount, node, *inFile, targets, *marker, *verifyLim, *dryRun)
 	default:
-		log.Fatalf("unknown -mode %q (scan|apply)", *mode)
+		log.Fatalf("unknown -mode %q (dump|scan|apply)", *mode)
 	}
 }
 
@@ -312,7 +313,7 @@ func splitAddresses(s string) []string {
 // resolveAlias maps an MVC public txid to its node txid via the tx_alias meta
 // map; unknown (non-aliased) txids pass through unchanged.
 func resolveAlias(metaStore *storage.MetaStore, publicTxID string) string {
-	raw, err := metaStore.Get([]byte("tx_alias:" + strings.ToLower(strings.TrimSpace(publicTxID))))
+	raw, err := metaStore.Get([]byte(aliasPrefix + strings.ToLower(strings.TrimSpace(publicTxID))))
 	if err != nil || len(raw) == 0 {
 		return publicTxID
 	}
@@ -377,56 +378,30 @@ func loadSpendSet(raw []byte) map[string]struct{} {
 	return set
 }
 
-// scanAddress enumerates candidates for one address against the node.
-func scanAddress(node nodeClient, metaStore *storage.MetaStore, incomeRaw, spendRaw []byte, address string) scanResult {
-	res := scanResult{stats: addressScanStat{Address: address}}
-	entries, incomeCount := loadIncomeRow(incomeRaw)
-	res.stats.IncomeCount = incomeCount
-	spendSet := loadSpendSet(spendRaw)
-	res.stats.SpentKnown = len(spendSet)
-
-	for _, outpoint := range sortedKeys(entries) {
-		entry := entries[outpoint]
-		if _, covered := spendSet[outpoint]; covered {
-			continue
-		}
-		found, txKnown, nodeValue, err := node.utxoSpent(resolveAlias(metaStore, entry.txID), entry.vout)
-		if err != nil {
-			res.stats.RPCErrors++
-			if res.stats.RPCErrors <= 5 || res.stats.RPCErrors%100 == 0 {
-				log.Printf("%s: rpc error for %s: %v", address, outpoint, err)
-			}
-			continue
-		}
-		if found {
-			res.stats.UnspentReal++
-			if nodeValue != entry.amount {
-				res.anomalies = append(res.anomalies, scanAnomaly{Address: address, Outpoint: outpoint,
-					Reason: fmt.Sprintf("live utxo amount mismatch: history=%d node=%d", entry.amount, nodeValue)})
-			}
-			continue
-		}
-		if !txKnown {
-			res.stats.Anomalies++
-			res.anomalies = append(res.anomalies, scanAnomaly{Address: address, Outpoint: outpoint,
-				Reason: "tx unknown to node; not provably spent, skipped"})
-			continue
-		}
-		res.stats.Candidates++
-		res.cands = append(res.cands, candidate{
-			Address: address, Outpoint: outpoint, TxID: entry.txID, Vout: entry.vout,
-			Amount: entry.amount, BlockTime: entry.blockTime,
-		})
+// runDump (offline) reads the target rows, computes pre-candidates (income
+// entries not covered by the spend row) and resolves aliases. No node RPC.
+func runDump(params config.IndexerParams, dataDir string, shardCount int, targets []string, outFile string) {
+	addressStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeIncome, shardCount)
+	if err != nil {
+		log.Fatalf("open income store: %v", err)
 	}
-	return res
-}
+	defer addressStore.Close()
+	spendStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeSpend, shardCount)
+	if err != nil {
+		log.Fatalf("open spend store: %v", err)
+	}
+	defer spendStore.Close()
+	metaStore, err := storage.NewMetaStore(dataDir)
+	if err != nil {
+		log.Fatalf("open meta store: %v", err)
+	}
+	defer metaStore.Close()
 
-func runScan(addressStore, spendStore *storage.PebbleStore, metaStore *storage.MetaStore, node nodeClient, targets []string) *scanReport {
-	report := &scanReport{GeneratedAt: time.Now().Unix()}
+	dump := &dumpFile{GeneratedAt: time.Now().Unix()}
 	for _, addr := range targets {
 		incomeRaw, err := addressStore.Get([]byte(addr))
 		if errors.Is(err, storage.ErrNotFound) {
-			log.Printf("scan %s: no income row, skipping", addr)
+			log.Printf("dump %s: no income row, skipping", addr)
 			continue
 		} else if err != nil {
 			log.Fatalf("read income row for %s: %v", addr, err)
@@ -435,26 +410,125 @@ func runScan(addressStore, spendStore *storage.PebbleStore, metaStore *storage.M
 		if err != nil && !errors.Is(err, storage.ErrNotFound) {
 			log.Fatalf("read spend row for %s: %v", addr, err)
 		}
-		res := scanAddress(node, metaStore, incomeRaw, spendRaw, addr)
-		report.Addresses = append(report.Addresses, res.stats)
-		report.Candidates = append(report.Candidates, res.cands...)
-		for _, a := range res.anomalies {
-			log.Printf("anomaly %s %s: %s", a.Address, a.Outpoint, a.Reason)
+		entries, incomeCount := loadIncomeRow(incomeRaw)
+		spendSet := loadSpendSet(spendRaw)
+
+		ad := addressDump{Address: addr, IncomeCount: incomeCount, SpendKnown: len(spendSet)}
+		for _, outpoint := range sortedKeys(entries) {
+			entry := entries[outpoint]
+			if _, covered := spendSet[outpoint]; covered {
+				continue
+			}
+			ad.PreCands = append(ad.PreCands, candidate{
+				Address: addr, Outpoint: outpoint, TxID: entry.txID,
+				NodeTxID: resolveAlias(metaStore, entry.txID),
+				Vout:     entry.vout, Amount: entry.amount, BlockTime: entry.blockTime,
+			})
 		}
+		log.Printf("dump %s: income=%d spend_known=%d pre_candidates=%d", addr, incomeCount, len(spendSet), len(ad.PreCands))
+		dump.Addresses = append(dump.Addresses, ad)
 	}
-	return report
+
+	data, err := json.MarshalIndent(dump, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal dump: %v", err)
+	}
+	if err := os.WriteFile(outFile, data, 0644); err != nil {
+		log.Fatalf("write dump: %v", err)
+	}
+	total := 0
+	for _, ad := range dump.Addresses {
+		total += len(ad.PreCands)
+	}
+	log.Printf("dump complete: %d addresses, %d pre-candidates -> %s", len(dump.Addresses), total, outFile)
 }
 
-// runApply writes the marker spend records from the scan file and clears the
-// tracked balance rows. The indexer MUST be stopped: the whole-row read-
-// modify-write races live indexing otherwise.
-func runApply(spendStore *storage.PebbleStore, metaStore *storage.MetaStore, params config.IndexerParams, dataDir string, shardCount int, node nodeClient, inFile string, targets []string, marker string, verifyLimit int, dryRun bool) {
+// runScan (online) validates pre-candidates from the dump against the node.
+// No store access — safe while the indexer runs.
+func runScan(node nodeClient, inFile string, targets []string, outFile string) {
 	data, err := os.ReadFile(inFile)
+	if err != nil {
+		log.Fatalf("read dump file: %v", err)
+	}
+	var dump dumpFile
+	if err := json.Unmarshal(data, &dump); err != nil {
+		log.Fatalf("parse dump file: %v", err)
+	}
+
+	want := make(map[string]struct{}, len(targets))
+	for _, a := range targets {
+		want[a] = struct{}{}
+	}
+
+	report := &scanReport{GeneratedAt: time.Now().Unix(), SourceDump: inFile}
+	for _, ad := range dump.Addresses {
+		if _, ok := want[ad.Address]; !ok {
+			continue
+		}
+		st := addressScanStat{Address: ad.Address, PreCands: len(ad.PreCands)}
+		var cands []candidate
+		for i, pc := range ad.PreCands {
+			found, txKnown, nodeValue, err := node.utxoSpent(pc.NodeTxID, pc.Vout)
+			if err != nil {
+				st.RPCErrors++
+				if st.RPCErrors <= 5 || st.RPCErrors%200 == 0 {
+					log.Printf("%s: rpc error for %s: %v", ad.Address, pc.Outpoint, err)
+				}
+				continue
+			}
+			if found {
+				st.UnspentReal++
+				if nodeValue != pc.Amount {
+					log.Printf("anomaly %s %s: live utxo amount mismatch history=%d node=%d", ad.Address, pc.Outpoint, pc.Amount, nodeValue)
+				}
+				continue
+			}
+			if !txKnown {
+				st.Anomalies++
+				if st.Anomalies <= 10 || st.Anomalies%200 == 0 {
+					log.Printf("anomaly %s %s: tx unknown to node; not provably spent, skipped", ad.Address, pc.Outpoint)
+				}
+				continue
+			}
+			st.Candidates++
+			cands = append(cands, pc)
+			if (i+1)%2000 == 0 {
+				log.Printf("%s: progress %d/%d pre-candidates (candidates=%d unspent=%d anomalies=%d rpcerr=%d)",
+					ad.Address, i+1, len(ad.PreCands), st.Candidates, st.UnspentReal, st.Anomalies, st.RPCErrors)
+			}
+		}
+		report.Addresses = append(report.Addresses, st)
+		report.Candidates = append(report.Candidates, cands...)
+		log.Printf("scan %s: pre=%d candidates=%d unspent_real=%d anomalies=%d rpc_errors=%d",
+			ad.Address, st.PreCands, st.Candidates, st.UnspentReal, st.Anomalies, st.RPCErrors)
+	}
+
+	out, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal scan report: %v", err)
+	}
+	if err := os.WriteFile(outFile, out, 0644); err != nil {
+		log.Fatalf("write scan report: %v", err)
+	}
+	log.Printf("scan complete: %d candidates -> %s", len(report.Candidates), outFile)
+}
+
+// runApply (offline) writes the marker spend records from the scan file and
+// clears the tracked balance rows. The indexer MUST be stopped: the whole-row
+// read-modify-write races live indexing otherwise.
+func runApply(params config.IndexerParams, dataDir string, shardCount int, node nodeClient, inFile string, targets []string, marker string, verifyLimit int, dryRun bool) {
+	spendStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeSpend, shardCount)
+	if err != nil {
+		log.Fatalf("open spend store: %v", err)
+	}
+	defer spendStore.Close()
+
+	scanData, err := os.ReadFile(inFile)
 	if err != nil {
 		log.Fatalf("read scan file: %v", err)
 	}
 	var report scanReport
-	if err := json.Unmarshal(data, &report); err != nil {
+	if err := json.Unmarshal(scanData, &report); err != nil {
 		log.Fatalf("parse scan file: %v", err)
 	}
 
@@ -488,7 +562,7 @@ func runApply(spendStore *storage.PebbleStore, metaStore *storage.MetaStore, par
 			limit = len(cands)
 		}
 		for _, c := range cands[:limit] {
-			found, _, _, err := node.utxoSpent(resolveAlias(metaStore, c.TxID), c.Vout)
+			found, _, _, err := node.utxoSpent(c.NodeTxID, c.Vout)
 			if err != nil {
 				log.Printf("%s: spot-verify rpc error for %s: %v", addr, c.Outpoint, err)
 				continue
