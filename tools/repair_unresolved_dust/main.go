@@ -61,10 +61,13 @@ type candidate struct {
 	Amount    int64  `json:"amount_satoshi"`
 	BlockTime int64  `json:"block_time"`
 	// Kind "spent" = the node's UTXO set reports the outpoint spent (spender
-	// unknown). Kind "tx_unknown" = the node does not know the transaction at
-	// all (pollution rows with garbage txids) — never a live UTXO (gettxout
-	// reads the UTXO set without needing txindex), so netting it out with a
-	// marker record is numerically safe.
+	// unknown). Kind "tx_unknown" = the node also cannot serve the
+	// transaction via getrawtransaction — either a garbage income row or a
+	// real historical tx outside the node's txindex coverage (verified on
+	// prod: the txid exists in its original block, gettxout still reports it
+	// spent). Either way gettxout null proves the outpoint is not in the
+	// spendable UTXO set, so netting it out with a marker record is
+	// numerically safe.
 	Kind string `json:"kind"`
 }
 
@@ -261,7 +264,7 @@ func main() {
 		rps            = flag.Int("rps", 100, "max node RPC requests per second")
 		marker         = flag.String("marker", markerDefault, "spender marker written into spend records")
 		verifyLim      = flag.Int("verify-limit", 3, "spot-verify first N candidates per address on apply")
-		includeUnknown = flag.Bool("include-unknown", false, "scan: also net out pre-candidates whose tx is unknown to the node (pollution rows — provably not live UTXOs)")
+		includeUnknown = flag.Bool("include-unknown", false, "scan: also net out pre-candidates whose tx the node cannot serve (spent per gettxout but getrawtransaction fails — txindex-incomplete historical txs or garbage rows; provably not live UTXOs)")
 		dryRun         = flag.Bool("dry-run", false, "apply: report what would be written without writing")
 	)
 	flag.Parse()
