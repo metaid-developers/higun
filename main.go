@@ -319,11 +319,14 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	budget := config.ChooseMemoryBudget(cfg.MemoryGB, cfg.MemoryBudget)
 	config.ApplyGoMemoryLimit(budget)
 
-	// Fail fast: syslogs backs reorg detection and error logs. Silently
-	// continuing (the old behavior) left reorg detection permanently blind
-	// and made the first query on the nil db panic the CheckReorg goroutine.
+	// Log loudly on init failure: syslogs backs reorg detection and error
+	// logs, and the nil-db guards in syslogs keep queries erroring instead
+	// of panicking. CGO_ENABLED=0 production builds run with the go-sqlite3
+	// stub by design (SOP: accepted degraded mode), so failing fast here
+	// would crash-loop those deployments — degraded-but-alive with a loud
+	// error is the correct behavior, panic-free is non-negotiable.
 	if err := syslogs.InitIndexerLogDB(cfg.DataDir + "/higun.db"); err != nil {
-		log.Fatalf("Failed to initialize indexer log database (reorg detection depends on it): %v", err)
+		log.Printf("WARNING: indexer log database unavailable (%v) — reorg detection and error logs are degraded", err)
 	}
 	config.GlobalConfig = cfg
 	config.GlobalNetwork, _ = cfg.GetChainParams()
