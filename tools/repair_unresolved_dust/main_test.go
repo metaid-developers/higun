@@ -229,6 +229,55 @@ func TestScanCountsRPCErrorsWithoutCandidates(t *testing.T) {
 func TestScanIncludeUnknownNetsPollutionRows(t *testing.T) {
 	env := newRepairTestEnv(t)
 	seedStandardCase(t, env)
+	// The unknown tx must be alias-resolvable: with a missing alias the
+	// public-form query proves nothing (version-10 txs are invisible to the
+	// node under their public form) and the entry must be SKIPPED.
+	if err := env.metaStore.Set([]byte("tx_alias:unknowntx"), []byte("unknownnodetx")); err != nil {
+		t.Fatalf("seed unknown alias: %v", err)
+	}
+	env.close()
+
+	dumpOut := filepath.Join(t.TempDir(), "dump.json")
+	runDump(env.params, env.dataDir, 1, []string{addrA}, dumpOut)
+
+	node := &fakeNode{
+		spent:   map[string]bool{"spenttx:1": true, nodeAliased + ":0": true},
+		live:    map[string]int64{"livetx:1": 300},
+		unknown: map[string]bool{"unknownnodetx": true},
+	}
+	candOut := filepath.Join(t.TempDir(), "candidates.json")
+	runScan(node, dumpOut, []string{addrA}, candOut, true)
+
+	data, err := os.ReadFile(candOut)
+	if err != nil {
+		t.Fatalf("read scan report: %v", err)
+	}
+	var report scanReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("parse scan report: %v", err)
+	}
+	if report.Addresses[0].Anomalies != 1 {
+		t.Fatalf("expected 1 tx-unknown counted, got %+v", report.Addresses[0])
+	}
+	got := map[string]candidate{}
+	for _, c := range report.Candidates {
+		got[c.Outpoint] = c
+	}
+	u, ok := got["unknowntx:1"]
+	if !ok || u.Kind != kindTxUnknown || u.NodeTxID != "unknownnodetx" {
+		t.Fatalf("expected tx_unknown candidate resolved via alias, got %+v", u)
+	}
+	if s, ok := got["spenttx:1"]; !ok || s.Kind != kindSpent {
+		t.Fatalf("expected spent candidate, got %+v", s)
+	}
+}
+
+// Without an alias entry the public-form query cannot prove spentness —
+// version-10 txs are invisible to the node under their public form — so
+// include-unknown must NOT net alias-missing entries.
+func TestScanIncludeUnknownSkipsAliasMissingEntries(t *testing.T) {
+	env := newRepairTestEnv(t)
+	seedStandardCase(t, env)
 	env.close()
 
 	dumpOut := filepath.Join(t.TempDir(), "dump.json")
@@ -250,19 +299,13 @@ func TestScanIncludeUnknownNetsPollutionRows(t *testing.T) {
 	if err := json.Unmarshal(data, &report); err != nil {
 		t.Fatalf("parse scan report: %v", err)
 	}
-	if report.Addresses[0].Anomalies != 1 {
-		t.Fatalf("expected 1 tx-unknown counted, got %+v", report.Addresses[0])
-	}
-	got := map[string]candidate{}
 	for _, c := range report.Candidates {
-		got[c.Outpoint] = c
+		if c.Outpoint == "unknowntx:1" {
+			t.Fatalf("alias-missing tx_unknown must not be netted, got %+v", c)
+		}
 	}
-	u, ok := got["unknowntx:1"]
-	if !ok || u.Kind != kindTxUnknown {
-		t.Fatalf("expected tx_unknown candidate for unknowntx:1, got %+v", u)
-	}
-	if s, ok := got["spenttx:1"]; !ok || s.Kind != kindSpent {
-		t.Fatalf("expected spent candidate, got %+v", s)
+	if report.Addresses[0].Candidates != 2 { // spenttx:1 + aliased spent; unknowntx skipped
+		t.Fatalf("expected 2 candidates (unknown skipped), got %+v", report.Addresses[0])
 	}
 }
 
