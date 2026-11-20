@@ -135,6 +135,12 @@ func (s *FtServer) StartMempoolCore() error {
 	s.mempoolInit = true
 	log.Println("Mempool manager started via API, monitoring new transactions...")
 
+	// Eviction reconciler: silently evicted FT txs (RBF replacement,
+	// mempoolexpiry, node restart) left mempool rows populated forever and
+	// overstated unconfirmed FT balances permanently — nothing removed them
+	// until confirmation. Mirror the BTC server's stale-entry sweep.
+	go s.startMempoolReconciler()
+
 	// Initialize mempool data (load existing mempool transactions)
 	go func() {
 		log.Println("Starting FT mempool data initialization...")
@@ -287,112 +293,112 @@ func (s *FtServer) rebuildMempool(c *gin.Context) {
 	})
 }
 
-	// /
+// /
 
-	// // Check if mempool is started
-	// if !s.mempoolInit {
-	// 	c.JSON(http.StatusBadRequest, gin.H{
-	// 		"success": false,
-	// 		"error":   "Mempool not started, please use /ft/mempool/start interface to start mempool first",
-	// 	})
-	// 	return
-	// }
+// // Check if mempool is started
+// if !s.mempoolInit {
+// 	c.JSON(http.StatusBadRequest, gin.H{
+// 		"success": false,
+// 		"error":   "Mempool not started, please use /ft/mempool/start interface to start mempool first",
+// 	})
+// 	return
+// }
 
-	// log.Println("Starting to clean and rebuild mempool data...")
+// log.Println("Starting to clean and rebuild mempool data...")
 
-	// // First stop current ZMQ connection (if any)
-	// s.mempoolMgr.Stop()
-	// log.Println("Stopped existing ZMQ connection and mempool monitoring")
+// // First stop current ZMQ connection (if any)
+// s.mempoolMgr.Stop()
+// log.Println("Stopped existing ZMQ connection and mempool monitoring")
 
-	// // Clear all mempool data
-	// err := s.mempoolMgr.CleanAllMempool()
-	// if err != nil {
-	// 	log.Printf("Error cleaning mempool data: %v, trying to recreate mempool manager", err)
+// // Clear all mempool data
+// err := s.mempoolMgr.CleanAllMempool()
+// if err != nil {
+// 	log.Printf("Error cleaning mempool data: %v, trying to recreate mempool manager", err)
 
-	// 	// Even if cleanup fails, continue to recreate mempool manager
-	// 	// Get configuration
-	// 	cfg, cfgErr := config.LoadConfig()
-	// 	if cfgErr != nil {
-	// 		c.JSON(http.StatusInternalServerError, gin.H{
-	// 			"success": false,
-	// 			"error":   "Failed to load configuration: " + cfgErr.Error(),
-	// 		})
-	// 		return
-	// 	}
+// 	// Even if cleanup fails, continue to recreate mempool manager
+// 	// Get configuration
+// 	cfg, cfgErr := config.LoadConfig()
+// 	if cfgErr != nil {
+// 		c.JSON(http.StatusInternalServerError, gin.H{
+// 			"success": false,
+// 			"error":   "Failed to load configuration: " + cfgErr.Error(),
+// 		})
+// 		return
+// 	}
 
-	// 	// Get chain parameters
-	// 	chainCfg, cfgErr := cfg.GetChainParams()
-	// 	if cfgErr != nil {
-	// 		c.JSON(http.StatusInternalServerError, gin.H{
-	// 			"success": false,
-	// 			"error":   "Failed to get chain parameters: " + cfgErr.Error(),
-	// 		})
-	// 		return
-	// 	}
+// 	// Get chain parameters
+// 	chainCfg, cfgErr := cfg.GetChainParams()
+// 	if cfgErr != nil {
+// 		c.JSON(http.StatusInternalServerError, gin.H{
+// 			"success": false,
+// 			"error":   "Failed to get chain parameters: " + cfgErr.Error(),
+// 		})
+// 		return
+// 	}
 
-	// 	// Recreate mempool manager
-	// 	basePath := s.mempoolMgr.GetBasePath()
-	// 	zmqAddress := s.mempoolMgr.GetZmqAddress()
+// 	// Recreate mempool manager
+// 	basePath := s.mempoolMgr.GetBasePath()
+// 	zmqAddress := s.mempoolMgr.GetZmqAddress()
 
-	// 	// Recreate mempool manager
-	// 	newMempoolMgr := mempool.NewFtMempoolManager(basePath,
-	// 		s.indexer.GetContractFtUtxoStore(),
-	// 		s.indexer.GetContractFtInfoStore(),
-	// 		s.indexer.GetContractFtGenesisStore(),
-	// 		s.indexer.GetContractFtGenesisOutputStore(),
-	// 		s.indexer.GetContractFtGenesisUtxoStore(),
-	// 		chainCfg, zmqAddress)
-	// 	if newMempoolMgr == nil {
-	// 		c.JSON(http.StatusInternalServerError, gin.H{
-	// 			"success": false,
-	// 			"error":   "Failed to recreate mempool manager",
-	// 		})
-	// 		return
-	// 	}
+// 	// Recreate mempool manager
+// 	newMempoolMgr := mempool.NewFtMempoolManager(basePath,
+// 		s.indexer.GetContractFtUtxoStore(),
+// 		s.indexer.GetContractFtInfoStore(),
+// 		s.indexer.GetContractFtGenesisStore(),
+// 		s.indexer.GetContractFtGenesisOutputStore(),
+// 		s.indexer.GetContractFtGenesisUtxoStore(),
+// 		chainCfg, zmqAddress)
+// 	if newMempoolMgr == nil {
+// 		c.JSON(http.StatusInternalServerError, gin.H{
+// 			"success": false,
+// 			"error":   "Failed to recreate mempool manager",
+// 		})
+// 		return
+// 	}
 
-	// 	// Update manager reference
-	// 	s.mempoolMgr = newMempoolMgr
-	// 	s.indexer.SetMempoolManager(newMempoolMgr)
-	// }
+// 	// Update manager reference
+// 	s.mempoolMgr = newMempoolMgr
+// 	s.indexer.SetMempoolManager(newMempoolMgr)
+// }
 
-	// // Get current index height as cleanup start height
-	// lastIndexedHeightBytes, err := s.metaStore.Get([]byte(common.MetaStoreKeyLastFtIndexedHeight))
-	// if err == nil {
-	// 	// Set current height as cleanup start height to avoid cleaning historical blocks
-	// 	log.Println("Setting mempool cleanup start height to current index height:", string(lastIndexedHeightBytes))
-	// 	err = s.metaStore.Set([]byte(common.MetaStoreKeyLastFtMempoolCleanHeight), lastIndexedHeightBytes)
-	// 	if err != nil {
-	// 		log.Printf("Failed to set mempool cleanup start height: %v", err)
-	// 	}
-	// } else {
-	// 	log.Printf("Failed to get current index height: %v", err)
-	// }
+// // Get current index height as cleanup start height
+// lastIndexedHeightBytes, err := s.metaStore.Get([]byte(common.MetaStoreKeyLastFtIndexedHeight))
+// if err == nil {
+// 	// Set current height as cleanup start height to avoid cleaning historical blocks
+// 	log.Println("Setting mempool cleanup start height to current index height:", string(lastIndexedHeightBytes))
+// 	err = s.metaStore.Set([]byte(common.MetaStoreKeyLastFtMempoolCleanHeight), lastIndexedHeightBytes)
+// 	if err != nil {
+// 		log.Printf("Failed to set mempool cleanup start height: %v", err)
+// 	}
+// } else {
+// 	log.Printf("Failed to get current index height: %v", err)
+// }
 
-	// // Restart ZMQ connection
-	// log.Println("Restarting ZMQ connection...")
-	// err = s.mempoolMgr.Start()
-	// if err != nil {
-	// 	c.JSON(http.StatusInternalServerError, gin.H{
-	// 		"success": false,
-	// 		"error":   "Failed to restart ZMQ connection: " + err.Error(),
-	// 	})
-	// 	return
-	// }
+// // Restart ZMQ connection
+// log.Println("Restarting ZMQ connection...")
+// err = s.mempoolMgr.Start()
+// if err != nil {
+// 	c.JSON(http.StatusInternalServerError, gin.H{
+// 		"success": false,
+// 		"error":   "Failed to restart ZMQ connection: " + err.Error(),
+// 	})
+// 	return
+// }
 
-	// // Record restart success message
-	// log.Println("ZMQ connection restarted successfully, should now be able to monitor new transactions")
+// // Record restart success message
+// log.Println("ZMQ connection restarted successfully, should now be able to monitor new transactions")
 
-	// // Start reinitializing mempool
-	// go func() {
-	// 	log.Println("Starting to reinitialize mempool data...")
-	// 	s.mempoolMgr.InitializeMempool(s.bcClient)
-	// 	log.Println("Mempool data reinitialization completed, system should now be able to process new transactions normally")
-	// }()
+// // Start reinitializing mempool
+// go func() {
+// 	log.Println("Starting to reinitialize mempool data...")
+// 	s.mempoolMgr.InitializeMempool(s.bcClient)
+// 	log.Println("Mempool data reinitialization completed, system should now be able to process new transactions normally")
+// }()
 
-	// c.JSON(http.StatusOK, gin.H{
-	// 	"success": true,
-	// 	"message": "Mempool data cleaned, ZMQ restarted, mempool is being rebuilt",
-	// })
+// c.JSON(http.StatusOK, gin.H{
+// 	"success": true,
+// 	"message": "Mempool data cleaned, ZMQ restarted, mempool is being rebuilt",
+// })
 
 // reindexBlocks reindexes blocks in specified range
 func (s *FtServer) reindexBlocks(c *gin.Context) {
@@ -681,4 +687,34 @@ func (s *FtServer) Start(addr string) error {
 		return err
 	}
 	return nil
+}
+
+// startMempoolReconciler periodically drops FT mempool rows whose
+// transactions the node no longer holds (silent evictions), mirroring the
+// BTC server's stale-entry sweep. stopCh exits; a failed mempool fetch
+// aborts the cycle without deleting anything.
+func (s *FtServer) startMempoolReconciler() {
+	interval := 10 * time.Minute
+	staleAfter := 10 * time.Minute
+	// Alias resolver over the tx_alias meta map: mempool rows carry public
+	// txids (GetNewHash) while the node's mempool lists node txids, and MVC
+	// version-10 txs may fall back to the node form. Liveness checks
+	// consult both forms.
+	resolve := func(txid string) string {
+		raw, err := s.metaStore.Get([]byte("tx_alias:" + strings.ToLower(strings.TrimSpace(txid))))
+		if err != nil || len(raw) == 0 {
+			return ""
+		}
+		return string(raw)
+	}
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-time.After(interval):
+			if _, err := s.mempoolMgr.ReconcileStaleEntries(s.bcClient, staleAfter, resolve); err != nil {
+				log.Printf("FT mempool reconciliation failed: %v", err)
+			}
+		}
+	}
 }

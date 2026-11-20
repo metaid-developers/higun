@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/metaid/utxo_indexer/common"
@@ -123,6 +124,13 @@ func (s *NftServer) StartMempoolCore() error {
 
 	// Mark as initialized
 	s.mempoolInit = true
+	log.Println("Mempool manager started via API, monitoring new transactions...")
+
+	// Eviction reconciler: silently evicted NFT txs (RBF replacement,
+	// mempoolexpiry, node restart) left mempool rows populated forever and
+	// overstated unconfirmed NFT balances permanently — nothing removed them
+	// until confirmation. Mirror the BTC server's stale-entry sweep.
+	go s.startMempoolReconciler()
 	log.Println("Mempool manager started via API, monitoring new transactions...")
 
 	// Initialize mempool data (load existing mempool transactions)
@@ -375,4 +383,34 @@ func (s *NftServer) Start(addr string) error {
 		return err
 	}
 	return nil
+}
+
+// startMempoolReconciler periodically drops FT mempool rows whose
+// transactions the node no longer holds (silent evictions), mirroring the
+// BTC server's stale-entry sweep. stopCh exits; a failed mempool fetch
+// aborts the cycle without deleting anything.
+func (s *NftServer) startMempoolReconciler() {
+	interval := 10 * time.Minute
+	staleAfter := 10 * time.Minute
+	// Alias resolver over the tx_alias meta map: mempool rows carry public
+	// txids (GetNewHash) while the node's mempool lists node txids, and MVC
+	// version-10 txs may fall back to the node form. Liveness checks
+	// consult both forms.
+	resolve := func(txid string) string {
+		raw, err := s.metaStore.Get([]byte("tx_alias:" + strings.ToLower(strings.TrimSpace(txid))))
+		if err != nil || len(raw) == 0 {
+			return ""
+		}
+		return string(raw)
+	}
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-time.After(interval):
+			if _, err := s.mempoolMgr.ReconcileStaleEntries(s.bcClient, staleAfter, resolve); err != nil {
+				log.Printf("NFT mempool reconciliation failed: %v", err)
+			}
+		}
+	}
 }
