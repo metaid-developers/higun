@@ -500,9 +500,12 @@ func runScan(node nodeClient, inFile string, targets []string, outFile string, i
 			}
 			if !txKnown {
 				st.Anomalies++
-				if includeUnknown {
-					// provably not a live UTXO: net it out with a marker
-					// record too (pc.NodeTxID resolved at dump time)
+				// Only net out when the queried form is the node's own txid
+				// (alias resolved at dump time). When the alias is missing,
+				// the query used the income row's public form — for MVC
+				// version-10 txs the node does not know that form, so "null"
+				// proves nothing and a LIVE utxo could be mis-netted.
+				if includeUnknown && pc.NodeTxID != pc.TxID {
 					unknown := pc
 					unknown.Kind = kindTxUnknown
 					st.Candidates++
