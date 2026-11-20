@@ -20,6 +20,15 @@ func txIDAliasMetaKey(txid string) string {
 	return txIDAliasMetaPrefix + txid
 }
 
+// storeTxIDAliases records the MVC version-10 txid mapping. Chain-verified
+// (2026-11-21, tx faf0a3a2…/86efbe13…): the NODE indexes version-10
+// transactions by the GetNewHash2 ("new hash") value, while bsvwire's
+// wire-format TxHash (tx.NodeID) is the wallet-facing legacy form the node
+// does not know. The alias must therefore map legacy -> node form:
+// ResolveTxIDAlias callers pass ids the node rejected and need the id the
+// node accepts. The previous direction (new -> legacy) poisoned every alias
+// consumer — getTxOut's degraded fallback redirected live queries to dead
+// ids and cleared /utxos for whole wallets.
 func (i *UTXOIndexer) storeTxIDAliases(transactions []*Transaction) error {
 	if i == nil || i.metaStore == nil || len(transactions) == 0 {
 		return nil
@@ -29,12 +38,12 @@ func (i *UTXOIndexer) storeTxIDAliases(transactions []*Transaction) error {
 		if tx == nil {
 			continue
 		}
-		publicTxID := strings.ToLower(strings.TrimSpace(tx.ID))
-		nodeTxID := strings.ToLower(strings.TrimSpace(tx.NodeID))
-		if publicTxID == "" || nodeTxID == "" || publicTxID == nodeTxID {
+		newHash := strings.ToLower(strings.TrimSpace(tx.ID))
+		legacyHash := strings.ToLower(strings.TrimSpace(tx.NodeID))
+		if newHash == "" || legacyHash == "" || newHash == legacyHash {
 			continue
 		}
-		aliases[txIDAliasMetaKey(publicTxID)] = nodeTxID
+		aliases[txIDAliasMetaKey(legacyHash)] = newHash
 	}
 	return i.metaStore.BulkSet(aliases)
 }

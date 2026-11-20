@@ -120,37 +120,41 @@ func TestBackfillMVCTxIDAliasesSkipsNonMVCAndMissingAdapter(t *testing.T) {
 }
 
 func TestBackfillMVCTxIDAliasesStoresAliasForTxDetail(t *testing.T) {
-	publicTxID := strings.Repeat("a", 64)
-	nodeTxID := strings.Repeat("b", 64)
+	// Chain-verified naming (2026-11-21): tx.ID (GetNewHash2) is the form the
+	// node indexes version-10 transactions under; tx.NodeID (bsvwire TxHash)
+	// is the legacy form the node rejects. The backfilled alias maps
+	// legacy -> node form so /tx queries arriving with the legacy id resolve.
+	legacyTxID := strings.Repeat("a", 64)
+	newTxID := strings.Repeat("b", 64)
 
 	metaStore := newBackfillTestMetaStore(t)
 	idx := newBackfillTestIndexer(t, metaStore)
 	setBackfillTestLastIndexedHeight(t, metaStore, 0)
 	adapter := &recordingBackfillAdapter{blocks: map[int64]*indexer.Block{
-		0: newBackfillAliasBlock(0, publicTxID, nodeTxID),
+		0: newBackfillAliasBlock(0, newTxID, legacyTxID),
 	}}
 	backfillClient := &Client{cfg: &config.Config{Chain: config.ChainMVC}, adapter: adapter}
 
 	if err := backfillClient.BackfillMVCTxIDAliases(idx, nil); err != nil {
 		t.Fatalf("BackfillMVCTxIDAliases: %v", err)
 	}
-	resolved, ok, err := idx.ResolveTxIDAlias(publicTxID)
+	resolved, ok, err := idx.ResolveTxIDAlias(legacyTxID)
 	if err != nil {
 		t.Fatalf("ResolveTxIDAlias: %v", err)
 	}
-	if !ok || resolved != nodeTxID {
-		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", resolved, ok, nodeTxID)
+	if !ok || resolved != newTxID {
+		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", resolved, ok, newTxID)
 	}
 
 	server := newTxDetailRPCServer(t, func(txid string) (any, *testRPCError) {
-		if txid == publicTxID {
+		if txid == legacyTxID {
 			return nil, &testRPCError{Code: -5, Message: "No such mempool or blockchain transaction"}
 		}
-		if txid != nodeTxID {
-			t.Fatalf("rpc txid = %s, want %s", txid, nodeTxID)
+		if txid != newTxID {
+			t.Fatalf("rpc txid = %s, want %s", txid, newTxID)
 		}
 		return map[string]any{
-			"txid":          nodeTxID,
+			"txid":          newTxID,
 			"confirmations": 1,
 			"vin":           []any{},
 			"vout":          []any{},
@@ -160,12 +164,12 @@ func TestBackfillMVCTxIDAliasesStoresAliasForTxDetail(t *testing.T) {
 
 	detailClient := newTestTxDetailClient(t, server.URL, config.ChainMVC)
 	detailClient.SetTxIDAliasResolver(idx)
-	got, err := detailClient.GetTransactionDetail(publicTxID)
+	got, err := detailClient.GetTransactionDetail(legacyTxID)
 	if err != nil {
 		t.Fatalf("GetTransactionDetail: %v", err)
 	}
-	if got.TxID != publicTxID || !got.Confirmed {
-		t.Fatalf("detail = %+v, want requested public txid and confirmed status", got)
+	if got.TxID != legacyTxID || !got.Confirmed {
+		t.Fatalf("detail = %+v, want requested legacy txid and confirmed status", got)
 	}
 }
 
@@ -200,12 +204,12 @@ func TestBackfillMVCTxIDAliasesUsesStreamingAdapterWithoutLoadingWholeBlock(t *t
 	if !reflect.DeepEqual(adapter.streamCalls, []int64{0, 1}) {
 		t.Fatalf("stream calls = %v, want [0 1]", adapter.streamCalls)
 	}
-	resolved, ok, err := idx.ResolveTxIDAlias(secondPublicTxID)
+	resolved, ok, err := idx.ResolveTxIDAlias(secondNodeTxID)
 	if err != nil {
 		t.Fatalf("ResolveTxIDAlias: %v", err)
 	}
-	if !ok || resolved != secondNodeTxID {
-		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", resolved, ok, secondNodeTxID)
+	if !ok || resolved != secondPublicTxID {
+		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", resolved, ok, secondPublicTxID)
 	}
 }
 

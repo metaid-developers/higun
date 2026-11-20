@@ -22,6 +22,8 @@
 //	       against the node (gettxout null + getrawtransaction existence
 //	       check separates "spent" from "tx unknown"; unknown txs are
 //	       anomalies, never written). Writes candidates.json. Rate-limited.
+//	undo  (offline, indexer stopped, ~1min) — exact inverse of an apply:
+//	        removes the marker segments recorded for the candidates.
 //	apply (offline, indexer stopped, ~1min) — consumes candidates.json,
 //	       spot-verifies against the node, writes marker spender records
 //	       (outpoint@blockTime@marker), skips candidates the indexer covered
@@ -300,6 +302,11 @@ func main() {
 		}
 		node := newRPCNodeClient(*rpcHost, *rpcPort, *rpcUser, *rpcPass, *rps)
 		runScan(node, *inFile, targets, *outFile, *includeUnknown)
+	case "undo":
+		if *inFile == "" {
+			*inFile = "candidates.json"
+		}
+		runUndo(params, *dataDir, *shardCount, *inFile, targets, *marker, *dryRun)
 	case "apply":
 		if *inFile == "" {
 			*inFile = "candidates.json"
@@ -635,6 +642,81 @@ func runApply(params config.IndexerParams, dataDir string, shardCount int, node 
 		}
 	}
 	log.Printf("apply done: addresses=%d records_added=%d dry_run=%v", len(repaired), added, dryRun)
+}
+
+// runUndo removes exactly the marker segments recorded by a previous apply
+// (the inverse operation): for every candidate outpoint, drop the
+// "outpoint@blockTime@marker" segment from the spend row. Use when a repair
+// pass netted entries that turn out to be live (e.g. a mis-classification
+// under an unreliable spentness oracle).
+func runUndo(params config.IndexerParams, dataDir string, shardCount int, inFile string, targets []string, marker string, dryRun bool) {
+	spendStore, err := storage.NewPebbleStore(params, dataDir, storage.StoreTypeSpend, shardCount)
+	if err != nil {
+		log.Fatalf("open spend store: %v", err)
+	}
+	defer spendStore.Close()
+
+	data, err := os.ReadFile(inFile)
+	if err != nil {
+		log.Fatalf("read scan file: %v", err)
+	}
+	var report scanReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		log.Fatalf("parse scan file: %v", err)
+	}
+	want := make(map[string]struct{}, len(targets))
+	for _, a := range targets {
+		want[a] = struct{}{}
+	}
+	byAddress := make(map[string][]string)
+	for _, c := range report.Candidates {
+		if _, ok := want[c.Address]; !ok {
+			continue
+		}
+		seg := c.Outpoint + "@" + strconv.FormatInt(c.BlockTime, 10) + "@" + marker
+		byAddress[c.Address] = append(byAddress[c.Address], seg)
+	}
+	removed := 0
+	for _, addr := range sortedKeys(byAddress) {
+		segs := byAddress[addr]
+		existing, err := spendStore.Get([]byte(addr))
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			log.Fatalf("read spend row for %s: %v", addr, err)
+		}
+		current := make([]string, 0, len(existing)/40)
+		removedSet := make(map[string]struct{}, len(segs))
+		for _, seg := range segs {
+			removedSet[seg] = struct{}{}
+		}
+		for _, seg := range strings.Split(string(existing), ",") {
+			if seg == "" {
+				continue
+			}
+			if _, hit := removedSet[seg]; hit {
+				removed++
+				continue
+			}
+			current = append(current, seg)
+		}
+		if dryRun {
+			log.Printf("%s: would remove %d marker segments (row %d -> %d)", addr, len(segs)-(len(existing)-len(current)), len(existing), len(current))
+			continue
+		}
+		if len(current) == 0 {
+			if err := spendStore.Delete([]byte(addr)); err != nil {
+				log.Fatalf("delete empty spend row for %s: %v", addr, err)
+			}
+			log.Printf("%s: spend row emptied by undo", addr)
+			removed += len(segs)
+			continue
+		}
+		slices.Sort(current)
+		if err := spendStore.Set([]byte(addr), []byte(","+strings.Join(current, ","))); err != nil {
+			log.Fatalf("write spend row for %s: %v", addr, err)
+		}
+		log.Printf("%s: removed %d marker segments (row -> %d)", addr, len(segs)-(len(existing)-len(current)), len(current))
+	}
+	log.Printf("undo done: removed=%d dry_run=%v", removed, dryRun)
 }
 
 // writeSpendRecords merges marker records into the spend rows, sorted with
