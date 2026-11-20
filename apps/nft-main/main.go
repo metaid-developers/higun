@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -266,7 +267,13 @@ func main() {
 	}
 	fmt.Println("cfg", cfg)
 	config.GlobalConfig = cfg
-	config.GlobalNetwork, _ = cfg.GetChainParams()
+	// Fail fast: a nil GlobalNetwork flows into the mempool manager and
+	// address decoding, producing garbage far from the config error site.
+	network, err := cfg.GetChainParams()
+	if err != nil {
+		log.Fatalf("Failed to resolve chain params: %v", err)
+	}
+	config.GlobalNetwork = network
 
 	// Create auto configuration
 	params := config.AutoConfigure(config.SystemResources{
@@ -524,18 +531,29 @@ func main() {
 	// 	log.Println("[FIX]Contract NFT owners fixed")
 	// }
 
-	// Create mempool manager but don't start it
-	log.Printf("Initializing mempool manager, ZMQ address: %s, network: %s", cfg.ZMQAddress, cfg.Network)
-	resources.mempoolMgr = mempool.NewNftMempoolManager(cfg.DataDir,
-		resources.contractNftUtxoStore,
-		resources.contractNftInfoStore,
-		resources.contractNftSummaryInfoStore,
-		resources.contractNftGenesisStore,
-		resources.contractNftGenesisOutputStore,
-		resources.contractNftGenesisUtxoStore,
-		config.GlobalNetwork, cfg.ZMQAddress[0])
-	if resources.mempoolMgr == nil {
-		log.Printf("Failed to create mempool manager")
+	// Create mempool manager but don't start it. Guard the ZMQ address:
+	// indexing cfg.ZMQAddress[0] directly panicked at startup on an empty
+	// list, and unlike root main.go the app proceeded instead of disabling
+	// the mempool.
+	zmqAddress := ""
+	if len(cfg.ZMQAddress) > 0 {
+		zmqAddress = strings.TrimSpace(cfg.ZMQAddress[0])
+	}
+	if zmqAddress != "" {
+		log.Printf("Initializing mempool manager, ZMQ address: %s, network: %s", cfg.ZMQAddress, cfg.Network)
+		resources.mempoolMgr = mempool.NewNftMempoolManager(cfg.DataDir,
+			resources.contractNftUtxoStore,
+			resources.contractNftInfoStore,
+			resources.contractNftSummaryInfoStore,
+			resources.contractNftGenesisStore,
+			resources.contractNftGenesisOutputStore,
+			resources.contractNftGenesisUtxoStore,
+			config.GlobalNetwork, zmqAddress)
+		if resources.mempoolMgr == nil {
+			log.Printf("Failed to create mempool manager")
+		}
+	} else {
+		log.Printf("Mempool disabled: no zmq_address configured")
 	}
 
 	// Set mempool manager, so indexer can query mempool UTXO
@@ -543,12 +561,16 @@ func main() {
 		idx.SetMempoolManager(resources.mempoolMgr)
 	}
 
-	// Create and start NFT mempool verification manager
-	resources.mempoolVerifyManager = mempool.NewNftMempoolVerifier(resources.mempoolMgr, 2*time.Second, 1000, params.WorkerCount)
-	if err := resources.mempoolVerifyManager.Start(); err != nil {
-		log.Printf("Failed to start mempool NFT verification manager: %v", err)
-	} else {
-		log.Println("mempool NFT verification manager started")
+	// Create and start NFT mempool verification manager (only with a live
+	// mempool — a nil manager is nil-guarded at runtime but logged an error
+	// every 2s)
+	if resources.mempoolMgr != nil {
+		resources.mempoolVerifyManager = mempool.NewNftMempoolVerifier(resources.mempoolMgr, 2*time.Second, 1000, params.WorkerCount)
+		if err := resources.mempoolVerifyManager.Start(); err != nil {
+			log.Printf("Failed to start mempool NFT verification manager: %v", err)
+		} else {
+			log.Println("mempool NFT verification manager started")
+		}
 	}
 
 	// Get current blockchain height
@@ -593,13 +615,42 @@ func main() {
 		log.Println("mempool core started")
 	}
 
+	// Reorg monitor: the contract stores have no rollback, so indexing on
+	// the wrong chain permanently diverges (the root indexer rolls back; the
+	// contract indexers cannot). On detection, stop the sync loop — no
+	// further wrong-chain writes — and alert loudly; the operator reindexes
+	// the affected contract range and restarts.
+	reorgStopCh := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(10 * time.Minute):
+			}
+			if from, to := resources.bcClient.FindReorgHeight(); from > 0 {
+				log.Printf("REORG DETECTED [%d..%d]: NFT contract stores have no rollback; stopping sync to prevent divergence. Reindex the affected contract range and restart.", from, to)
+				close(reorgStopCh)
+				return
+			}
+		}
+	}()
+	syncStopCh := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+		case <-reorgStopCh:
+		}
+		close(syncStopCh)
+	}()
+
 	// Use goroutine to start block sync
 	go func() {
 		for {
-			if err := resources.bcClient.SyncBlocks(idx, checkInterval, stopCh, firstSyncCompleted); err != nil {
+			if err := resources.bcClient.SyncBlocks(idx, checkInterval, syncStopCh, firstSyncCompleted); err != nil {
 				log.Printf("Failed to sync NFT blocks: %v, retrying in 15 seconds...", err)
 				select {
-				case <-stopCh:
+				case <-syncStopCh:
 					return
 				case <-time.After(15 * time.Second):
 				}

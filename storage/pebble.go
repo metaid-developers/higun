@@ -1228,6 +1228,46 @@ func (s *PebbleStore) BatchDeleteByMap(data map[string][]string) error {
 	return nil
 }
 
+// SampleKeys returns up to limit keys, seeking each shard from startKey (a
+// random position for the balance patrol) and continuing from the shard start
+// when the seek lands near the end. Keys only — values are never fetched, so
+// the scan stays cheap even on large rows.
+func (s *PebbleStore) SampleKeys(startKey []byte, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	perShard := (limit + len(s.shards) - 1) / len(s.shards)
+	keys := make([]string, 0, limit)
+	for _, db := range s.shards {
+		iter, err := db.NewIter(&pebble.IterOptions{LowerBound: startKey})
+		if err != nil {
+			continue
+		}
+		collected := 0
+		for valid := iter.First(); valid && collected < perShard; valid = iter.Next() {
+			keys = append(keys, string(append([]byte(nil), iter.Key()...)))
+			collected++
+		}
+		iter.Close()
+		if collected == 0 {
+			// seek landed past the shard's last key: wrap to the beginning
+			iter, err := db.NewIter(&pebble.IterOptions{})
+			if err != nil {
+				continue
+			}
+			for valid := iter.First(); valid && collected < perShard; valid = iter.Next() {
+				keys = append(keys, string(append([]byte(nil), iter.Key()...)))
+				collected++
+			}
+			iter.Close()
+		}
+	}
+	if len(keys) > limit {
+		keys = keys[:limit]
+	}
+	return keys
+}
+
 // Sync 将所有分片的 WAL 刷新到磁盘
 // 建议在每个区块处理完成后调用，确保数据持久化
 func (s *PebbleStore) Sync() error {
@@ -2135,11 +2175,14 @@ func (s *PebbleStore) QueryUTXODetails(outpoints *[]string) (map[string]UTXODeta
 		final[item.key] = item.detail
 	}
 
+	// Fail loudly on shard read errors: a partial result treats the missing
+	// outpoints as "unresolved", which mints phantom confirmed balances in
+	// processSpend and drops reorg re-credits in DoDelete. All callers retry
+	// idempotently (merger dedup + startup replay guard), so an error is
+	// always recoverable; a silent partial read is not.
 	select {
 	case err := <-errCh:
-		if len(final) == 0 {
-			return nil, err
-		}
+		return nil, err
 	default:
 	}
 	return final, nil

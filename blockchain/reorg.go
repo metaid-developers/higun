@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+
+
+
 	"github.com/metaid/utxo_indexer/syslogs"
 )
 
@@ -70,6 +74,15 @@ func detectReorgFromLogs(logs []syslogs.IndexerLog, getChainHash func(height int
 // 找出最后一个相同的区块,这个区块之后的区块就是重组的区块
 // 记录重组的区块信息
 func (c *Client) FindReorgHeight() (int, int) {
+	return findReorgHeightWith(func(height int) (*chainhash.Hash, error) {
+		return c.GetBlockHash(int64(height))
+	})
+}
+
+// findReorgHeightWith is the shared reorg-detection core used by the main
+// client and the FT/NFT clients (whose contract stores need the same fork
+// detection even though they cannot roll back).
+func findReorgHeightWith(getBlockHash func(height int) (*chainhash.Hash, error)) (int, int) {
 	data, err := syslogs.QueryUnReorgIndexerLogs(500, 0)
 	if err != nil || len(data) == 0 {
 		fmt.Println(err)
@@ -77,7 +90,7 @@ func (c *Client) FindReorgHeight() (int, int) {
 	}
 
 	detection, ok := detectReorgFromLogs(data, func(height int) (string, error) {
-		chainBlockHash, err := c.GetBlockHash(int64(height))
+		chainBlockHash, err := getBlockHash(height)
 		if err != nil {
 			return "", err
 		}

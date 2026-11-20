@@ -141,6 +141,14 @@ func main() {
 		}
 		log.Printf("Wallet Gateway enabled")
 	}
+	if cfg.BalancePatrolEnabled {
+		interval := time.Duration(cfg.BalancePatrolIntervalMinutes) * time.Minute
+		if _, err := idx.StartBalancePatrol(interval, cfg.BalancePatrolAddresses, cfg.BalancePatrolRPCBudget); err != nil {
+			log.Printf("[BalancePatrol] disabled: %v", err)
+		} else {
+			log.Printf("[BalancePatrol] enabled: interval=%v addresses=%d rpc_budget=%d", interval, cfg.BalancePatrolAddresses, cfg.BalancePatrolRPCBudget)
+		}
+	}
 	log.Printf("Starting UTXO indexer API, port: %s", cfg.APIPort)
 	blockindexer.SetRouter(ApiServer)
 	go ApiServer.Start(fmt.Sprintf(":%s", cfg.APIPort))
@@ -311,7 +319,12 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	budget := config.ChooseMemoryBudget(cfg.MemoryGB, cfg.MemoryBudget)
 	config.ApplyGoMemoryLimit(budget)
 
-	syslogs.InitIndexerLogDB(cfg.DataDir + "/higun.db")
+	// Fail fast: syslogs backs reorg detection and error logs. Silently
+	// continuing (the old behavior) left reorg detection permanently blind
+	// and made the first query on the nil db panic the CheckReorg goroutine.
+	if err := syslogs.InitIndexerLogDB(cfg.DataDir + "/higun.db"); err != nil {
+		log.Fatalf("Failed to initialize indexer log database (reorg detection depends on it): %v", err)
+	}
 	config.GlobalConfig = cfg
 	config.GlobalNetwork, _ = cfg.GetChainParams()
 

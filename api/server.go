@@ -89,6 +89,7 @@ func (s *Server) setupRoutes() {
 	s.Router.GET("/carriers/backfill/status", s.carrierBackfillStatus)
 	// Rich list: addresses sorted by balance descending
 	s.Router.GET("/rich-list", s.getRichList)
+	s.Router.GET("/balance/patrol/status", s.getBalancePatrolStatus)
 	s.Router.GET("/tx/:txid", s.getTxDetail)
 }
 
@@ -246,7 +247,11 @@ func (s *Server) startMempoolCleaner() {
 // drag /balance away from reality (stuck negative unconfirmed balance).
 func (s *Server) startMempoolReconciler() {
 	reconcileInterval := 10 * time.Minute
-	staleAfter := time.Hour
+	// Silent mempool evictions (RBF replacement, mempoolexpiry, node
+	// restart) leave phantom unconfirmed rows until this sweep runs; a
+	// one-hour wrongness window on /balance was too long — 10 minutes
+	// balances freshness against the sweep's abort-on-fetch-failure safety.
+	staleAfter := 10 * time.Minute
 	for {
 		select {
 		case <-s.stopCh:
@@ -357,6 +362,20 @@ func (s *Server) rebuildMempool(c *gin.Context) {
 		"message": "Mempool rebuilt successfully",
 		"status":  "running",
 	})
+}
+
+// getBalancePatrolStatus surfaces the balance patrol's latest run (drift
+// found, samples, counters). Empty JSON when the patrol is disabled.
+func (s *Server) getBalancePatrolStatus(c *gin.Context) {
+	p := s.indexer.GetBalancePatrol()
+	if p == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"enabled": false,
+			"reason":  "balance patrol disabled: set balance_patrol_enabled and ensure the node resolver is configured",
+		})
+		return
+	}
+	c.Data(http.StatusOK, "application/json", p.MarshalStatus())
 }
 
 // authorizeAdmin gates destructive admin endpoints. reindexBlocks can wipe

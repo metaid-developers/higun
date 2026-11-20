@@ -384,6 +384,13 @@ func (i *UTXOIndexer) updateConfirmedBalanceIndexes(deltas map[string]confirmedB
 	if len(deltas) == 0 || i.balanceStore == nil {
 		return nil
 	}
+	// Serialize delta application: the reorg-rollback goroutine (CheckReorg →
+	// DoDelete) and live block indexing can race on the same address's
+	// read-modify-write, and the loser's update is silently lost — a phantom
+	// source on every address a reorg touches. Both paths run idempotent
+	// operations under this lock, so ordering no longer matters.
+	i.balanceApplyMu.Lock()
+	defer i.balanceApplyMu.Unlock()
 	if reindex {
 		if i.IsReindexing() {
 			i.accumulateReindexBalanceDeltas(deltas)

@@ -246,6 +246,16 @@ func (m *NftVerifyManager) verifyUtxo(outpoint, utxoData string) error {
 	//Get initial genesis UTXO from contractNftGenesisStore
 	genesisUtxo, err := m.indexer.contractNftGenesisStore.Get([]byte(usedGenesisOutpoint))
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			// Terminal classification: the genesis outpoint has no record and
+			// can never succeed on retry. Leaving the entry in the uncheck
+			// store pinned the batch window at the head so every newer UTXO
+			// stayed unverified and missing from balances.
+			if setErr := m.indexer.invalidNftOutpointStore.Set([]byte(outpoint), []byte(utxoData+"@not_used-genesis_not_found")); setErr != nil {
+				return errors.New("Failed to set invalid UTXO: " + setErr.Error())
+			}
+			return m.indexer.uncheckNftOutpointStore.Delete([]byte(outpoint))
+		}
 		fmt.Printf("[BLOCK]Failed to get initial genesis UTXO [%s][%s]: %s", outpoint, usedGenesisOutpoint, err.Error())
 		return err
 	}

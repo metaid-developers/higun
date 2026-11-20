@@ -58,3 +58,14 @@ func (c *Client) ResolveOutpointCanonical(txID string, index uint32) (address st
 	}
 	return address, out.Value, canonicalTxID, nil
 }
+
+// OutpointLive reports whether the outpoint is still in the node's spendable
+// UTXO set (gettxout non-null, MVC alias-resolved). The balance patrol uses
+// it as its spentness oracle.
+func (c *Client) OutpointLive(txID string, index uint32) (bool, error) {
+	out, err := c.getTxOut(txID, index)
+	if err != nil {
+		return false, err
+	}
+	return out != nil, nil
+}

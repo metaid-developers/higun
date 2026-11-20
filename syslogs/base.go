@@ -134,6 +134,9 @@ func InsertIndexerLog(log IndexerLog) error {
 	return nil
 }
 func UpdateIndexerReorg(fromHeight int, toHeight int) error {
+	if db == nil {
+		return nil
+	}
 	query := `UPDATE IndexerLog SET Reorg = 1 WHERE Height >= ? AND Height <= ?`
 	_, err := db.Exec(query, fromHeight, toHeight)
 	if err != nil {
@@ -168,6 +171,9 @@ func InsertReorgLog(log ReorgLog) error {
 }
 
 func QueryIndexerLogs(limit, offset int) ([]IndexerLog, error) {
+	if db == nil {
+		return nil, fmt.Errorf("indexer log database not initialized")
+	}
 	query := `SELECT Height, BlockHash, ExpectedInTxCount, ActualInTxCount, ExpectedOutTxCount, ActualOutTxCount, CompletionTime, BlockTime,TxNum,AddressNum,Reorg FROM IndexerLog ORDER BY ID DESC LIMIT ? OFFSET ?`
 	rows, err := db.Query(query, limit, offset)
 	if err != nil {
@@ -188,6 +194,9 @@ func QueryIndexerLogs(limit, offset int) ([]IndexerLog, error) {
 }
 
 func QueryUnReorgIndexerLogs(limit, offset int) ([]IndexerLog, error) {
+	if db == nil {
+		return nil, fmt.Errorf("indexer log database not initialized")
+	}
 	query := `SELECT Height, BlockHash, ExpectedInTxCount, ActualInTxCount, ExpectedOutTxCount, ActualOutTxCount, CompletionTime, BlockTime, TxNum, AddressNum FROM IndexerLog WHERE Reorg = 0 ORDER BY ID DESC LIMIT ? OFFSET ?`
 	rows, err := db.Query(query, limit, offset)
 	if err != nil {
@@ -208,6 +217,9 @@ func QueryUnReorgIndexerLogs(limit, offset int) ([]IndexerLog, error) {
 }
 
 func QueryErrLogs(limit, offset int) ([]ErrLog, error) {
+	if db == nil {
+		return nil, fmt.Errorf("error log database not initialized")
+	}
 	query := `SELECT ErrType, Height, BlockHash, Timestamp, ErrorMessage FROM ErrLog ORDER BY ID DESC LIMIT ? OFFSET ?`
 	rows, err := db.Query(query, limit, offset)
 	if err != nil {

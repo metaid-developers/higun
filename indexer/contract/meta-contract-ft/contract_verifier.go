@@ -249,6 +249,18 @@ func (m *FtVerifyManager) verifyUtxo(outpoint, utxoData string) error {
 	//Get initial genesis UTXO from contractFtGenesisStore
 	genesisUtxo, err := m.indexer.contractFtGenesisStore.Get([]byte(usedGenesisOutpoint))
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			// The genesis outpoint has no record (genesis tx predates the
+			// indexer's start height, or a partial-index gap). This can never
+			// succeed on retry, and leaving the entry in the uncheck store
+			// pinned the batch window at the head so every newer UTXO stayed
+			// unverified and missing from balances. Classify invalid and drop
+			// from the uncheck store, same as the not-used path above.
+			if setErr := m.indexer.invalidFtOutpointStore.Set([]byte(outpoint), []byte(utxoData+"@not_used-genesis_not_found")); setErr != nil {
+				return errors.New("Failed to set invalid UTXO: " + setErr.Error())
+			}
+			return m.indexer.uncheckFtOutpointStore.Delete([]byte(outpoint))
+		}
 		return err
 	}
 	// fmt.Printf("Found genesisUtxo for [%s]: %s\n", usedGenesisOutpoint, string(genesisUtxo))

@@ -133,6 +133,12 @@ func (i *ContractNftIndexer) GetNftUTXOsByAddress(address, codeHash, genesis str
 
 	// Get spent NFT UTXOs
 	spendData, _, err := i.addressNftSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, 0, 0, fmt.Errorf("load spend history from i.addressNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -336,6 +342,12 @@ func (i *ContractNftIndexer) GetFastNftUTXOsByCodeHashGenesis(codeHash, genesis 
 	// Build spend map for this codeHash@genesis
 	spendMap := make(map[string]struct{})
 	spendData, _, err := i.codeHashGenesisNftSpendStore.GetWithShard([]byte(key))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.codeHashGenesisNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -492,6 +504,12 @@ func (i *ContractNftIndexer) GetNftUTXOsByCodeHashGenesis(codeHash, genesis stri
 
 	// Get spent NFT UTXOs
 	spendData, _, err := i.codeHashGenesisNftSpendStore.GetWithShard([]byte(key))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.codeHashGenesisNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -687,6 +705,12 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByAddress(address, codeHash, genesis
 
 	// Get spent NFT sell UTXOs
 	spendData, _, err := i.addressSellNftSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, 0, 0, fmt.Errorf("load spend history from i.addressSellNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -891,6 +915,12 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByCodeHashGenesis(codeHash, genesis 
 
 	// Get spent NFT sell UTXOs
 	spendData, _, err := i.codeHashGenesisSellNftSpendStore.GetWithShard([]byte(key))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.codeHashGenesisSellNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -1076,6 +1106,12 @@ func (i *ContractNftIndexer) GetNftUtxoCountByAddress(address string) (count int
 
 	// Get spent NFT UTXOs
 	spendData, _, err := i.addressNftSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return 0, fmt.Errorf("load spend history from i.addressNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -1186,6 +1222,12 @@ func (i *ContractNftIndexer) GetNftAddressSummary(address string, cursor, size i
 
 	// Get spent NFT UTXOs
 	spendData, _, err := i.addressNftSpendStore.GetWithShard(addrKey)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, 0, 0, fmt.Errorf("load spend history from i.addressNftSpendStore: %w", err)
+	}
 	if err == nil {
 		for _, spendValue := range strings.Split(string(spendData), ",") {
 			if spendValue == "" {
@@ -2356,6 +2398,12 @@ func (i *ContractNftIndexer) GetNftGenesis(codeHash, genesis string) (*NftGenesi
 		// Get spent UTXOs for issue address
 		spendMap := make(map[string]struct{})
 		spendData, _, err := i.addressNftSpendStore.GetWithShard([]byte(issueAddress))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// Fail closed: an unreadable spend row would count spent UTXOs as
+		// unspent and overstate the balance. NotFound is the normal empty
+		// case and keeps the original flow.
+		return nil, fmt.Errorf("load spend history from i.addressNftSpendStore: %w", err)
+	}
 		if err == nil {
 			for _, spendValue := range strings.Split(string(spendData), ",") {
 				if spendValue == "" {

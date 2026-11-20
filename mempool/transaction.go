@@ -617,6 +617,21 @@ func (m *MempoolManager) ReconcileStaleEntries(bcClient interface{}, maxAge time
 // InitializeMempool fetches and processes all current mempool transactions from the node at startup
 // This method runs asynchronously to avoid blocking the main program
 func (m *MempoolManager) InitializeMempool(bcClient interface{}) {
+	// Wire the ZMQ reconnect callback: on every reconnection the node's
+	// current mempool is re-ingested (non-wiping, bounded) to close the gap
+	// left by transactions announced while disconnected. The callback
+	// captures bcClient by value; wiring is idempotent across restarts.
+	m.mu.Lock()
+	for _, client := range m.zmqClient {
+		bc := bcClient
+		client.SetReconnectCallback(func() {
+			if err := m.InitializeMempoolSync(bc); err != nil {
+				log.Printf("Mempool reconnect re-ingest failed: %v", err)
+			}
+		})
+	}
+	m.mu.Unlock()
+
 	// Use a separate goroutine to avoid blocking the main program
 	go func() {
 		if err := m.InitializeMempoolSync(bcClient); err != nil {
