@@ -40,6 +40,7 @@ type Server struct {
 	// and the whitelisted-script UTXO index), mirroring getTxDetailFn's test seam.
 	getRawTxHexFn    func(string) (string, string, error)
 	broadcastTxHexFn func(string) (string, error)
+	getTxProofFn     func(string) (*blockchain.TxMerkleProof, error)
 	walletGatewayEnabled bool
 }
 
@@ -96,10 +97,11 @@ func (s *Server) setupRoutes() {
 	s.Router.GET("/balance/patrol/status", s.getBalancePatrolStatus)
 	s.Router.GET("/tx/:txid", s.getTxDetail)
 	// MVC swap data layer (docs/swap-pool-data-requirements.md): R2 raw tx,
-	// R3 broadcast; R1 proof and R4 whitelisted-script UTXO index register
-	// alongside these.
+	// R3 broadcast, R1 SPV proof; the R4 whitelisted-script UTXO index
+	// registers alongside these.
 	s.Router.GET("/mvc/tx/:txid/raw", s.getMvcRawTx)
 	s.Router.POST("/mvc/broadcast", s.broadcastMvcTx)
+	s.Router.GET("/mvc/tx/:txid/proof", s.getMvcTxProof)
 }
 
 func (s *Server) EnableWalletGateway(cfg wallet.Config) error {

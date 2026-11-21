@@ -81,6 +81,40 @@ func (s *Server) getMvcRawTx(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// getMvcTxProof implements R1: GET /mvc/tx/:txid/proof -> TxMerkleProof.
+// SPV proofs only exist for confirmed transactions; unconfirmed or unknown
+// txids answer 404 (0-conf flows build from raw txs and fetch proofs after
+// confirmation). The proof is bound to the node-form txid; legacyTxid is
+// attached when the version-10 legacy form differs.
+func (s *Server) getMvcTxProof(c *gin.Context) {
+	if !s.requireMVC(c) {
+		return
+	}
+	txid := strings.ToLower(strings.TrimSpace(c.Param("txid")))
+	if !validTxID(txid) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid txid"})
+		return
+	}
+	fetch := s.getTxProofFn
+	if fetch == nil {
+		if s.bcClient == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "blockchain client not configured"})
+			return
+		}
+		fetch = s.bcClient.GetTxMerkleProof
+	}
+	proof, err := fetch(txid)
+	if err != nil {
+		if errors.Is(err, blockchain.ErrTransactionNotFound) || errors.Is(err, blockchain.ErrTxUnconfirmed) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "transaction not found or not confirmed"})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "merkle proof unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, proof)
+}
+
 // broadcastMvcTx implements R3: POST /mvc/broadcast {"hex": "<raw tx hex>"}
 // -> {"txid": "...", "message": ""}. Success returns the node's txid (the
 // node txid form); node-side rejection returns the node's error message. The

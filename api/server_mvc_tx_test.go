@@ -188,3 +188,53 @@ func TestBroadcastMvcTxRejectsMissingHex(t *testing.T) {
 type mockBroadcastError struct{ msg string }
 
 func (e *mockBroadcastError) Error() string { return e.msg }
+
+func TestGetMvcTxProofReturnsProof(t *testing.T) {
+	withMVCConfig(t)
+	server := NewServer(nil, nil, make(chan struct{}))
+	server.getTxProofFn = func(txid string) (*blockchain.TxMerkleProof, error) {
+		if txid != strings.Repeat("a", 64) {
+			t.Fatalf("requested txid = %s", txid)
+		}
+		return &blockchain.TxMerkleProof{
+			TxID:         strings.Repeat("b", 64),
+			LegacyTxID:   strings.Repeat("a", 64),
+			Height:       800000,
+			BlockHash:    strings.Repeat("c", 64),
+			BlockHeader:  strings.Repeat("00", 80),
+			MerkleBranch: []string{strings.Repeat("dd", 32), strings.Repeat("ee", 32)},
+			TxIndex:      3,
+			TxHex:        "01000000010000000000",
+		}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mvc/tx/"+strings.Repeat("a", 64)+"/proof", nil)
+	rec := httptest.NewRecorder()
+	server.Router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"height":800000`, `"txIndex":3`, `"blockHeader"`, `"merkleBranch"`, `"txHex"`, `"legacyTxid"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %s: %s", want, body)
+		}
+	}
+}
+
+func TestGetMvcTxProofUnconfirmedIs404(t *testing.T) {
+	withMVCConfig(t)
+	server := NewServer(nil, nil, make(chan struct{}))
+	server.getTxProofFn = func(txid string) (*blockchain.TxMerkleProof, error) {
+		return nil, blockchain.ErrTxUnconfirmed
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mvc/tx/"+strings.Repeat("a", 64)+"/proof", nil)
+	rec := httptest.NewRecorder()
+	server.Router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 for unconfirmed tx", rec.Code)
+	}
+}
