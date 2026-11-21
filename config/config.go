@@ -121,6 +121,15 @@ type Config struct {
 	UTXOValidationEnabled             bool                `yaml:"utxo_validation_enabled"`
 	UTXOValidationConcurrency         int                 `yaml:"utxo_validation_concurrency"`
 	UTXOValidationRPCTimeoutSeconds   int                 `yaml:"utxo_validation_rpc_timeout_seconds"`
+	// MVC swap 数据层(docs/swap-pool-data-requirements.md R4a):按白名单索引
+	// 合约(非标准脚本)UTXO。swap_script_hashes 为完整锁定脚本的 sha256 hex
+	// 列表;swap_codehashes 为脚本代码段(最后一段 data push)的 hash160 hex
+	// 列表。两者任一命中即入库,查询以 sha256(全脚本) 为 scripthash 主键。
+	// 白名单只在进程启动时加载:修改后需重启;新增白名单前的历史区块需
+	// reindex(/blocks/reindex)才会入库。
+	SwapIndexEnabled  bool     `yaml:"swap_index_enabled"`
+	SwapScriptHashes  []string `yaml:"swap_script_hashes"`
+	SwapCodehashes    []string `yaml:"swap_codehashes"`
 	RPC                               RPCConfig           `yaml:"rpc"`
 	Wallet                            WalletGatewayConfig `yaml:"wallet"`
 	Diagnostics                       DiagnosticsConfig   `yaml:"diagnostics"`

@@ -35,6 +35,17 @@ rpc:
   user: "test"
   password: "test"
 
+# MVC swap 数据层白名单索引（docs/swap-api.md / docs/swap-pool-data-requirements.md R4a）
+# 仅 chain: mvc 部署生效。任一白名单命中即索引该合约 UTXO，查询走 GET /swap/utxos。
+# 白名单在启动时加载：修改后需重启；新增白名单前的历史块需 /blocks/reindex 回放才入库。
+# 未启用时零开销（不建存储、不装匹配器）。
+# swap_index_enabled: true
+# swap_script_hashes:      # 完整锁定脚本 sha256 hex（64 位/项）
+#   - "<sha256(script) hex>"
+# swap_codehashes:         # 脚本代码段（最后一段 data push）hash160 hex（40 位/项）
+#   - "<hash160(code segment) hex>"
+
+
 diagnostics:
   enabled: false
   bind: "127.0.0.1:6060"

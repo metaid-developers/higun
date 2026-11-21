@@ -41,6 +41,7 @@ type Server struct {
 	getRawTxHexFn    func(string) (string, string, error)
 	broadcastTxHexFn func(string) (string, error)
 	getTxProofFn     func(string) (*blockchain.TxMerkleProof, error)
+	getSwapUTXOsFn   func(scripthash, txid string, includeSpent, includeMempool bool) ([]indexer.SwapUTXO, error)
 	walletGatewayEnabled bool
 }
 
@@ -102,6 +103,7 @@ func (s *Server) setupRoutes() {
 	s.Router.GET("/mvc/tx/:txid/raw", s.getMvcRawTx)
 	s.Router.POST("/mvc/broadcast", s.broadcastMvcTx)
 	s.Router.GET("/mvc/tx/:txid/proof", s.getMvcTxProof)
+	s.Router.GET("/swap/utxos", s.getSwapUTXOs)
 }
 
 func (s *Server) EnableWalletGateway(cfg wallet.Config) error {

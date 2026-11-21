@@ -43,6 +43,7 @@ type UTXOIndexer struct {
 	rankStore               *storage.PebbleStore
 	carrierStore            *storage.PebbleStore
 	carrierGate             *storage.BloomGate
+	swapStore               *storage.PebbleStore // MVC swap whitelist index (docs/swap-pool-data-requirements.md R4a)
 	metaStore               *storage.MetaStore
 	bootstrapBalanceIndexFn func() error
 	mu                      sync.RWMutex
@@ -629,6 +630,12 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 		// Only process transactions in current batch
 		var mempoolIncomeKeys []string
 		var inCnt = 0
+		var swapPointRows, swapIncomeRows map[string][]string
+		var swapIncomeDelKeys []string
+		if i.swapStore != nil {
+			swapPointRows = make(map[string][]string, 4)
+			swapIncomeRows = make(map[string][]string, 4)
+		}
 		for i := start; i < end; i++ {
 			tx := block.Transactions[i]
 			for x, out := range tx.Outputs {
@@ -642,6 +649,22 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 				amount, amountErr := strconv.ParseInt(out.Amount, 10, 64)
 				v := common.ConcatBytesOptimized([]string{out.Address, out.Amount, blockTimeStr, strconv.Itoa(x)}, "@")
 				txMap[tx.ID] = append(txMap[tx.ID], v)
+				// Swap whitelist hit: record the outpoint, its scripthash
+				// ledger income row, and the mempool records confirmation
+				// retires.
+				if out.ScriptHex != "" && swapPointRows != nil {
+					if scriptHash := swapScriptHashOf(out.ScriptHex); scriptHash != "" {
+						point := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x)}, ":")
+						incomeDelKey := accumulateSwapIncome(swapIncomeUpdate{
+							Point:      point,
+							ScriptHash: scriptHash,
+							Amount:     out.Amount,
+							Height:     strconv.FormatInt(blockHeight, 10),
+							ScriptHex:  out.ScriptHex,
+						}, swapPointRows, swapIncomeRows)
+						swapIncomeDelKeys = append(swapIncomeDelKeys, incomeDelKey)
+					}
+				}
 				// 只在BlockFilesEnabled时才累积到allBlock（避免内存泄露）
 				if config.GlobalConfig.BlockFilesEnabled {
 					allBlock.UtxoData[tx.ID] = append(allBlock.UtxoData[tx.ID], v)
@@ -824,6 +847,52 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 			}
 			mempoolIncomeKeys = nil // Clean up memory
 		}
+
+		// Swap whitelist index: persist this batch's confirmed outpoints and
+		// income rows, then retire the matching mempool swap records.
+		if i.swapStore != nil && (len(swapPointRows) > 0 || len(swapIncomeRows) > 0) {
+			if len(swapPointRows) > 0 {
+				if err := i.swapStore.BulkSetMapConcurrent(&swapPointRows, workers); err != nil {
+					errMsg := syslogs.ErrLog{
+						Height:       block.Height,
+						BlockHash:    block.BlockHash,
+						ErrType:      "SwapPointBulkSet",
+						Timestamp:    time.Now().Unix(),
+						ErrorMessage: err.Error(),
+					}
+					syslogs.InsertErrLog(errMsg)
+					return 0, 0, fmt.Errorf("failed to write swap point rows: %w", err)
+				}
+			}
+			if len(swapIncomeRows) > 0 {
+				if err := i.swapStore.BulkMergeMapConcurrent(&swapIncomeRows, workers); err != nil {
+					errMsg := syslogs.ErrLog{
+						Height:       block.Height,
+						BlockHash:    block.BlockHash,
+						ErrType:      "SwapIncomeBulkMerge",
+						Timestamp:    time.Now().Unix(),
+						ErrorMessage: err.Error(),
+					}
+					syslogs.InsertErrLog(errMsg)
+					return 0, 0, fmt.Errorf("failed to merge swap income rows: %w", err)
+				}
+			}
+		}
+		if len(swapIncomeDelKeys) > 0 && i.mempoolManager != nil && !reindex && blockHeight > CleanedHeight {
+			if err := i.mempoolManager.BatchDeleteSwapIncome(swapIncomeDelKeys); err != nil {
+				log.Printf("Failed to delete mempool swap income records: %v", err)
+			}
+			for _, delKey := range swapIncomeDelKeys {
+				if idx := strings.IndexByte(delKey, '_'); idx > 0 {
+					if err := i.mempoolManager.DeleteSwapPoint(delKey[idx+1:]); err != nil {
+						log.Printf("Failed to delete mempool swap point %s: %v", delKey[idx+1:], err)
+					}
+				}
+			}
+		}
+		swapPointRows = nil
+		swapIncomeRows = nil
+		swapIncomeDelKeys = nil
 
 		// Immediately clean up memory for current batch
 		for k := range txMap {
@@ -1177,6 +1246,38 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 		}
 		dbQueryTime := time.Since(tDbQuery)
 		queryTime := time.Since(tQuery)
+
+		// Swap whitelist spends: route each resolved point to its scripthash
+		// spend ledger. Points without a swap p: row resolve to nothing.
+		var swapSpendRows map[string][]string
+		var swapSpendDelKeys []string
+		if i.swapStore != nil && len(batchPoints) > 0 {
+			swapPoints, swapErr := i.resolveSwapPointsBatch(batchPoints, workers)
+			if swapErr != nil {
+				errMsg := syslogs.ErrLog{
+					Height:       block.Height,
+					BlockHash:    block.BlockHash,
+					ErrType:      "SwapPointResolve",
+					Timestamp:    time.Now().Unix(),
+					ErrorMessage: swapErr.Error(),
+				}
+				syslogs.InsertErrLog(errMsg)
+				return 0, fmt.Errorf("failed to resolve swap points: %w", swapErr)
+			}
+			if len(swapPoints) > 0 {
+				swapSpendRows = make(map[string][]string, len(swapPoints))
+				for point, scriptHash := range swapPoints {
+					delKey := accumulateSwapSpend(swapSpendUpdate{
+						Point:      point,
+						ScriptHash: scriptHash,
+						Spender:    pointTxMap[point],
+						Height:     strconv.FormatInt(blockHeight, 10),
+					}, swapSpendRows)
+					swapSpendDelKeys = append(swapSpendDelKeys, delKey)
+				}
+			}
+		}
+
 		//add time
 		deleteKeys, spendRows := buildSpendRecordSegments(addressResult, pointTxMap, canonicalRewrites, blockTimeStr)
 		//log.Printf(">>>[processSpend] finish QueryUTXOAddresses")
@@ -1201,6 +1302,28 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 		} else {
 			cnt = inCnt
 		}
+
+		// Swap spend ledger rows + retire the matching mempool swap spends.
+		if len(swapSpendRows) > 0 {
+			if err := i.swapStore.BulkMergeMapConcurrent(&swapSpendRows, workers); err != nil {
+				errMsg := syslogs.ErrLog{
+					Height:       block.Height,
+					BlockHash:    block.BlockHash,
+					ErrType:      "SwapSpendBulkMerge",
+					Timestamp:    time.Now().Unix(),
+					ErrorMessage: err.Error(),
+				}
+				syslogs.InsertErrLog(errMsg)
+				return 0, fmt.Errorf("failed to merge swap spend rows: %w", err)
+			}
+		}
+		if len(swapSpendDelKeys) > 0 && i.mempoolManager != nil && !reindex && blockHeight > CleanedHeight {
+			if err := i.mempoolManager.BatchDeleteSwapSpend(swapSpendDelKeys); err != nil {
+				log.Printf("Failed to delete mempool swap spend records: %v", err)
+			}
+		}
+		swapSpendRows = nil
+		swapSpendDelKeys = nil
 
 		// 只在第一个batch且数据库查询超过0.5秒时打印详细信息
 		if batchIndex == 0 && dbQueryTime.Seconds() > 0.5 {
@@ -1281,6 +1404,13 @@ type Block struct {
 	UtxoPartIndex  int                  `json:"utxo_part_index"`
 	SpendPartIndex int                  `json:"spend_part_index"`
 	IsPartialBlock bool                 `json:"-"` // Mark whether it is a partial block for batch processing
+	// MVC swap whitelist rows created by this block, used by reorg rollback
+	// (DoDelete) to retire exactly what indexIncome wrote. Not archived in
+	// blockfiles: the chain-rebuilt rollback path is the primary and only
+	// consumer.
+	SwapIncomeData map[string][]string
+	SwapSpendData  map[string][]string
+	SwapPointKeys  []string
 }
 
 func (b *Block) Validate() error {
@@ -1312,6 +1442,10 @@ type Input struct {
 type Output struct {
 	Address string
 	Amount  string
+	// ScriptHex is set only when the output's locking script hits the MVC
+	// swap whitelist (swap_matcher.go); empty for every regular output, so
+	// the block pipeline carries no extra payload for them.
+	ScriptHex string
 }
 
 // SetMempoolManager sets the mempool manager
@@ -1328,6 +1462,7 @@ func (i *UTXOIndexer) ResetConfirmedHistoryForReindex() error {
 		{name: "spend", store: i.spendStore},
 		{name: "balance", store: i.balanceStore},
 		{name: "rank", store: i.rankStore},
+		{name: "swap", store: i.swapStore},
 	}
 
 	for _, item := range stores {
