@@ -7,31 +7,37 @@ import (
 	"github.com/metaid/utxo_indexer/storage"
 )
 
-func TestTxIDAliasStorePersistsPublicToNodeMapping(t *testing.T) {
+// Chain-verified (2026-11-21, faf0a3a2…/86efbe13…): the node indexes MVC
+// version-10 transactions by the GetNewHash2 value (tx.ID), and bsvwire's
+// TxHash (tx.NodeID) is the legacy form the node does not know. The alias
+// must map legacy -> node form so callers that arrive with a rejected legacy
+// id can be resolved to the id the node accepts. The previous direction
+// (new -> legacy) poisoned every alias consumer.
+func TestTxIDAliasStorePersistsLegacyToNodeMapping(t *testing.T) {
 	metaStore, err := storage.NewMetaStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewMetaStore: %v", err)
 	}
 	t.Cleanup(func() { _ = metaStore.Close() })
 
-	publicTxID := strings.Repeat("a", 64)
-	nodeTxID := strings.Repeat("b", 64)
+	newTxID := strings.Repeat("a", 64) // GetNewHash2 output = node form
+	legacyTxID := strings.Repeat("b", 64)
 	idx := &UTXOIndexer{metaStore: metaStore}
 
 	if err := idx.storeTxIDAliases([]*Transaction{
-		{ID: publicTxID, NodeID: nodeTxID},
+		{ID: newTxID, NodeID: legacyTxID},
 		{ID: strings.Repeat("c", 64), NodeID: strings.Repeat("c", 64)},
 		{ID: strings.Repeat("d", 64)},
 	}); err != nil {
 		t.Fatalf("storeTxIDAliases: %v", err)
 	}
 
-	got, ok, err := idx.ResolveTxIDAlias(publicTxID)
+	got, ok, err := idx.ResolveTxIDAlias(legacyTxID)
 	if err != nil {
 		t.Fatalf("ResolveTxIDAlias: %v", err)
 	}
-	if !ok || got != nodeTxID {
-		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", got, ok, nodeTxID)
+	if !ok || got != newTxID {
+		t.Fatalf("ResolveTxIDAlias = (%s, %v), want (%s, true)", got, ok, newTxID)
 	}
 
 	if _, ok, err := idx.ResolveTxIDAlias(strings.Repeat("c", 64)); err != nil || ok {
