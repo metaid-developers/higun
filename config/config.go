@@ -128,7 +128,8 @@ type Config struct {
 	// 可变状态位于距脚本尾部定长偏移的数据段内,故 code=script[:len-DATA_LEN]、
 	// codeHash=hash160(code),同一合约的不同实例(状态不同)命中同一 codehash。
 	// swap_code_tail_len 即该合约的 DATA_LEN(=RAW_DATA_LEN+OP_PUSH_LEN,字节),
-	// 见 mvcswap-core tslib proto(私有仓库,由合约方提供)。
+	// 见 mvcswap-core tslib proto。已知值: tokenSwapProto(V2 swap)=207,
+	// swapV2Proto(range 池)=384;自研合约实例按其 proto 常量配置。
 	// 两者任一命中即入库,查询以 sha256(全脚本) 为 scripthash 主键。
 	// 白名单只在进程启动时加载:修改后需重启;新增白名单前的历史区块需
 	// 重放(从池子 genesis 起按区间 reindex,或 reset=true 全量)才入库。

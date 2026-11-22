@@ -44,8 +44,9 @@ rpc:
 #   - "<sha256(script) hex>"
 # swap_codehashes:         # 脚本代码前缀 hash160 hex（40 位/项），同一合约不同实例共用
 #   - "<hash160(code) hex>"
-# swap_code_tail_len: 0    # swap 合约的 DATA_LEN（字节）= tslib proto 的 RAW_DATA_LEN+OP_PUSH_LEN；
-                           # 代码前缀 = script[:len-DATA_LEN]，配置 codehashes 时必填
+# swap_code_tail_len: 207  # swap 合约的 DATA_LEN（字节）= tslib proto 的 RAW_DATA_LEN+OP_PUSH_LEN；
+                           # 已知值: mvcswap-core tokenSwapProto(V2 swap)=207、swapV2Proto(range)=384，
+                           # 自研合约实例按其 proto 常量配置；代码前缀 = script[:len-DATA_LEN]，配 codehashes 时必填
 
 
 diagnostics:

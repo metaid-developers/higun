@@ -231,3 +231,76 @@ func bytesRepeat(b byte, n int) []byte {
 	}
 	return out
 }
+
+// TestSwapCodehashMatchesMvcswapTokenSwapProtoLayout 按 mvcswap-core
+// tslib/tokenSwapProto.ts 的真实字段链构造脚本尾部（DATA_LEN=207），锁定
+// codehash 口径：
+//
+//	[swapFeeRate 4][projFeeRate 4][minProjFee 8][projFeeAddress 20]
+//	[ownerAddress 20][contractHashRoot 20][lpTokenId 20]
+//	[fetchTokenScriptHash 20][token1Amount 8][token2Amount 8][lpAmount 8]
+//	= swap custom data 140B
+//	+ proto header 20B + dataVersion 5B（CUSTOM_DATA_SIZE_OFFSET=65 →
+//	  GENESISTX_ID_OFFSET=61 处起 genesisTxid 36B）
+//	+ customDataSize 4B + OP_PUSHDATA1 头 2B（opcode+长度，OP_PUSH_DATA_LEN=2）
+//	= 207B（getDataLen()）
+func TestSwapCodehashMatchesMvcswapTokenSwapProtoLayout(t *testing.T) {
+	const swapDataLen = 207 // mvcswap-core tslib/tokenSwapProto.ts getDataLen()
+
+	buildSwapTail := func(t *testing.T, swapFields []byte) []byte {
+		t.Helper()
+		if len(swapFields) != 140 {
+			t.Fatalf("swap custom data must be 140B (offsets 65..205), got %d", len(swapFields))
+		}
+		tail := make([]byte, 0, swapDataLen)
+		tail = append(tail, swapFields...)                      // [140B custom data]
+		tail = append(tail, make([]byte, 20)...)                // proto header
+		tail = append(tail, make([]byte, 36)...)                // genesisTxid
+		var dataSize [4]byte                                    // customDataSize (LE)
+		binary.LittleEndian.PutUint32(dataSize[:], 140+20+5+36) // 201: offsets 65..205 的总长
+		tail = append(tail, dataSize[:]...)
+		tail = append(tail, make([]byte, 5)...) // dataVersion
+		// OP_PUSHDATA1 头：opcode 0x4c + 1 字节长度（205 ≤ 255），开销正好
+		// 等于 proto 的 OP_PUSH_DATA_LEN=2 —— DATA_LEN = 205+2 = 207。
+		tail = append(tail, 0x4c, byte(swapDataLen-2))
+		if len(tail) != swapDataLen {
+			t.Fatalf("swap tail assembly = %dB, want 207", len(tail))
+		}
+		return tail
+	}
+
+	// 同一合约代码 + 两个不同的池子状态实例（0-conf 链式续约前后）。
+	code := []byte("tokenSwapMain-contract-code")
+	swapInstanceA := buildSwapTail(t, bytesRepeat(0xa1, 140))
+	swapInstanceB := buildSwapTail(t, bytesRepeat(0xb2, 140))
+
+	buildScript := func(tail []byte) []byte {
+		head, err := txscript.NewScriptBuilder().AddData(code).Script()
+		if err != nil {
+			t.Fatalf("script head: %v", err)
+		}
+		return append(head, tail...)
+	}
+	scriptA := buildScript(swapInstanceA)
+	scriptB := buildScript(swapInstanceB)
+
+	wantCodeHash := hash160Hex(scriptA[:len(scriptA)-swapDataLen])
+	if hash160Hex(scriptB[:len(scriptB)-swapDataLen]) != wantCodeHash {
+		t.Fatalf("two instances of the same tokenSwapProto contract must share the codehash")
+	}
+
+	m := NewSwapScriptMatcher(true, nil, []string{wantCodeHash}, swapDataLen)
+	for name, script := range map[string][]byte{"A": scriptA, "B": scriptB} {
+		if scriptHex, _ := m.Match(script); scriptHex != hex.EncodeToString(script) {
+			t.Fatalf("%s: tokenSwapProto(207) instance not matched", name)
+		}
+	}
+	// DATA_LEN 配错（比如用了 range 池的 384 或 FT 的 147）必须不命中——
+	// 这正是 swap_code_tail_len 必须按合约 proto 配置的原因。
+	for _, wrongLen := range []int{384, 147} {
+		m := NewSwapScriptMatcher(true, nil, []string{wantCodeHash}, wrongLen)
+		if scriptHex, _ := m.Match(scriptA); scriptHex != "" {
+			t.Fatalf("wrong DATA_LEN %d must not match", wrongLen)
+		}
+	}
+}

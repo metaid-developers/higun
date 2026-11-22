@@ -78,7 +78,7 @@ swap_codehashes:           # 脚本代码前缀 hash160 的 hex 列表（40 hex/
 swap_code_tail_len: 147    # swap 合约的 DATA_LEN（字节）；代码前缀 = script[:len-DATA_LEN]
 ```
 
-- **codehash 口径**（与 mvc-labs token-core/nft-core 的 `getScriptCodeHash` 完全同构）：MetaContract 布局中可变状态位于距脚本**尾部**定长偏移的数据段内，故 `code = script[:len-DATA_LEN]`、`codeHash = hash160(code)`（ripemd160(sha256)）。`swap_code_tail_len` 即你们 mvcswap-core tslib proto 里的 `DATA_LEN`（`= RAW_DATA_LEN + OP_PUSH_LEN`，单位字节）——mvcswap-core 仓库不公开且你们会部署自己的合约实例，故由配置提供而非硬编码；**配置 swap_codehashes 时必填**，缺省则 codehash 分支禁用并告警（错误尾长会匹配到错误实例，宁可不用）。注意这与 token-core 的 FT（DATA_LEN=147）不同，以你们合约编译产物为准。
+- **codehash 口径**（与 mvcswap-core `tslib/tokenSwapProto.ts` 的 `getScriptCodeHash` 完全同构，已对照本地仓库源码核实）：MetaContract 布局中可变状态位于距脚本**尾部**定长偏移的数据段内，故 `code = script[:len-DATA_LEN]`、`codeHash = hash160(code)`（ripemd160(sha256)）。`swap_code_tail_len` 即 mvcswap-core tslib proto 里的 `DATA_OFFSET`（`getDataLen()`，单位字节）。**已知值：tokenSwapProto（V2 swap，MVP 布局）= 207；swapV2Proto（range 池）= 384**；自研合约实例按其 proto 常量配置。**配置 swap_codehashes 时必填**，缺省则 codehash 分支禁用并告警（错误尾长会匹配到错误实例，宁可不用）。参考：token-core 的 FT proto 是另一套布局（DATA_LEN=147），两者不可混用。
 - 两种白名单任一命中即索引；索引主键一律为 `sha256(完整锁定脚本)`（scripthash），codehash 命中允许同一合约的不同实例共享查询面。
 - **配置在进程启动时加载**：修改白名单需重启生效。白名单新增前已索引的历史区块不会回溯入库——如需历史数据，从池子 genesis 交易所在高度起用 `/blocks/reindex?start=<H>&end=<H>`（配合 `admin_token`）按区间重放到当前高度，或 `?reset=true` 全量重置重建；白名单变更后未重放区间的池子历史 UTXO 不可查（新块照常入库）。
 - 未配置（`swap_index_enabled` 缺省 false 或白名单全空）时零开销：匹配器不安装、swap 存储不打开、`/swap/utxos` 返回 400 `swap index disabled`。
