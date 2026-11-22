@@ -37,13 +37,15 @@ rpc:
 
 # MVC swap 数据层白名单索引（docs/swap-api.md / docs/swap-pool-data-requirements.md R4a）
 # 仅 chain: mvc 部署生效。任一白名单命中即索引该合约 UTXO，查询走 GET /swap/utxos。
-# 白名单在启动时加载：修改后需重启；新增白名单前的历史块需 /blocks/reindex 回放才入库。
-# 未启用时零开销（不建存储、不装匹配器）。
+# 白名单在启动时加载：修改后需重启；新增白名单前的历史块需重放（从池子 genesis
+# 起按区间 reindex，或 reset=true 全量）才入库。未启用时零开销。
 # swap_index_enabled: true
-# swap_script_hashes:      # 完整锁定脚本 sha256 hex（64 位/项）
+# swap_script_hashes:      # 完整锁定脚本 sha256 hex（64 位/项），精确匹配
 #   - "<sha256(script) hex>"
-# swap_codehashes:         # 脚本代码段（最后一段 data push）hash160 hex（40 位/项）
-#   - "<hash160(code segment) hex>"
+# swap_codehashes:         # 脚本代码前缀 hash160 hex（40 位/项），同一合约不同实例共用
+#   - "<hash160(code) hex>"
+# swap_code_tail_len: 0    # swap 合约的 DATA_LEN（字节）= tslib proto 的 RAW_DATA_LEN+OP_PUSH_LEN；
+                           # 代码前缀 = script[:len-DATA_LEN]，配置 codehashes 时必填
 
 
 diagnostics:

@@ -123,13 +123,19 @@ type Config struct {
 	UTXOValidationRPCTimeoutSeconds   int                 `yaml:"utxo_validation_rpc_timeout_seconds"`
 	// MVC swap 数据层(docs/swap-pool-data-requirements.md R4a):按白名单索引
 	// 合约(非标准脚本)UTXO。swap_script_hashes 为完整锁定脚本的 sha256 hex
-	// 列表;swap_codehashes 为脚本代码段(最后一段 data push)的 hash160 hex
-	// 列表。两者任一命中即入库,查询以 sha256(全脚本) 为 scripthash 主键。
+	// 列表(精确匹配);swap_codehashes 为脚本代码前缀的 hash160 hex 列表——
+	// 按 MetaContract proto 惯例(同 mvc-labs token-core 的 getScriptCodeHash):
+	// 可变状态位于距脚本尾部定长偏移的数据段内,故 code=script[:len-DATA_LEN]、
+	// codeHash=hash160(code),同一合约的不同实例(状态不同)命中同一 codehash。
+	// swap_code_tail_len 即该合约的 DATA_LEN(=RAW_DATA_LEN+OP_PUSH_LEN,字节),
+	// 见 mvcswap-core tslib proto(私有仓库,由合约方提供)。
+	// 两者任一命中即入库,查询以 sha256(全脚本) 为 scripthash 主键。
 	// 白名单只在进程启动时加载:修改后需重启;新增白名单前的历史区块需
-	// reindex(/blocks/reindex)才会入库。
+	// 重放(从池子 genesis 起按区间 reindex,或 reset=true 全量)才入库。
 	SwapIndexEnabled  bool     `yaml:"swap_index_enabled"`
 	SwapScriptHashes  []string `yaml:"swap_script_hashes"`
 	SwapCodehashes    []string `yaml:"swap_codehashes"`
+	SwapCodeTailLen   int      `yaml:"swap_code_tail_len"`
 	RPC                               RPCConfig           `yaml:"rpc"`
 	Wallet                            WalletGatewayConfig `yaml:"wallet"`
 	Diagnostics                       DiagnosticsConfig   `yaml:"diagnostics"`

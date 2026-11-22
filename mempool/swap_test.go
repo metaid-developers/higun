@@ -23,7 +23,7 @@ import (
 // afterwards.
 func installSwapMatcher(t *testing.T, scriptHashes []string) {
 	t.Helper()
-	indexer.SetSwapScriptMatcher(indexer.NewSwapScriptMatcher(true, scriptHashes, nil))
+	indexer.SetSwapScriptMatcher(indexer.NewSwapScriptMatcher(true, scriptHashes, nil, 0))
 	t.Cleanup(func() { indexer.SetSwapScriptMatcher(nil) })
 }
 

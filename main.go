@@ -112,7 +112,7 @@ func main() {
 		if mempoolMgr != nil {
 			mempoolMgr.SetSwapStore(swapStore)
 		}
-		log.Printf("[Swap] whitelist index active: script_hashes=%d codehashes=%d", len(cfg.SwapScriptHashes), len(cfg.SwapCodehashes))
+		log.Printf("[Swap] whitelist index active: script_hashes=%d codehashes=%d code_tail_len=%d", len(cfg.SwapScriptHashes), len(cfg.SwapCodehashes), cfg.SwapCodeTailLen)
 	}
 
 	// Set blockchain client for cache warmup
@@ -341,7 +341,7 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	// construction: mempool's swap ledgers and the block converters both
 	// consult it from their first call.
 	if cfg.Chain == config.ChainMVC {
-		if matcher := indexer.NewSwapScriptMatcher(cfg.SwapIndexEnabled, cfg.SwapScriptHashes, cfg.SwapCodehashes); matcher != nil {
+		if matcher := indexer.NewSwapScriptMatcher(cfg.SwapIndexEnabled, cfg.SwapScriptHashes, cfg.SwapCodehashes, cfg.SwapCodeTailLen); matcher != nil {
 			indexer.SetSwapScriptMatcher(matcher)
 		} else if cfg.SwapIndexEnabled {
 			log.Printf("[Swap] swap_index_enabled set but both whitelists are empty or invalid; swap index disabled")
