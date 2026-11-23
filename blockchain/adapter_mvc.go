@@ -588,6 +588,11 @@ func (a *MVCAdapter) convertMVCTxToIndexerTx(tx *bsvwire.MsgTx) *indexer.Transac
 			Address: address,
 			Amount:  strconv.FormatInt(out.Value, 10),
 		}
+		if indexer.SwapIndexEnabled() {
+			if scriptHex, _ := indexer.MatchSwapOutput(out.PkScript); scriptHex != "" {
+				outputs[i].ScriptHex = scriptHex
+			}
+		}
 	}
 
 	nodeTxID := tx.TxHash().String()

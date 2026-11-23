@@ -12,9 +12,11 @@ import (
 )
 
 type stubMempoolManager struct {
-	income map[string]string
-	spend  map[string]string
-	utxos  []common.Utxo
+	income     map[string]string
+	spend      map[string]string
+	utxos      []common.Utxo
+	swapIncome map[string]string
+	swapSpend  map[string]string
 }
 
 func (m *stubMempoolManager) GetDataByAddress(address string) (map[string]string, map[string]string) {
@@ -34,6 +36,14 @@ func (m *stubMempoolManager) BatchDeleteIncom(list []string) error { return nil 
 func (m *stubMempoolManager) BatchDeleteSpend(list []string) error { return nil }
 
 func (m *stubMempoolManager) RestartMempool(bcClient interface{}) error { return nil }
+
+func (m *stubMempoolManager) GetSwapMempoolLedgers(scripthash string) (map[string]string, map[string]string) {
+	return m.swapIncome, m.swapSpend
+}
+func (m *stubMempoolManager) GetSwapMempoolPointsForTx(txid string) map[string]string { return nil }
+func (m *stubMempoolManager) BatchDeleteSwapIncome(list []string) error               { return nil }
+func (m *stubMempoolManager) BatchDeleteSwapSpend(list []string) error                { return nil }
+func (m *stubMempoolManager) DeleteSwapPoint(point string) error                      { return nil }
 
 type stubConfirmedUTXOValidator struct {
 	unspent         map[string]bool

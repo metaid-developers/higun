@@ -1503,6 +1503,13 @@ func (c *Client) convertBlock(block *btcjson.GetBlockVerboseTxResult, height int
 					Address: address,
 					Amount:  amount,
 				}
+				if indexer.SwapIndexEnabled() {
+					if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
+						if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+							outputs[k].ScriptHex = scriptHex
+						}
+					}
+				}
 				if find := addressIncome[address]; find != nil {
 					addressIncome[address] = append(find, &indexer.Income{TxID: tx.Txid, Index: strconv.Itoa(k), Value: amount})
 				} else {
@@ -1600,6 +1607,13 @@ func (c *Client) convertBlock(block *btcjson.GetBlockVerboseTxResult, height int
 			outputs[k] = &indexer.Output{
 				Address: address,
 				Amount:  amount,
+			}
+			if indexer.SwapIndexEnabled() {
+				if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
+					if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+						outputs[k].ScriptHex = scriptHex
+					}
+				}
 			}
 			if find := addressIncome[address]; find != nil {
 				addressIncome[address] = append(find, &indexer.Income{TxID: tx.Txid, Index: strconv.Itoa(k), Value: amount})
@@ -1743,6 +1757,11 @@ func (c *Client) convertMvcTxToIndexerTx(tx *bsvwire.MsgTx) *indexer.Transaction
 			Address: address,
 			Amount:  amount,
 		}
+		if indexer.SwapIndexEnabled() {
+			if scriptHex, _ := indexer.MatchSwapOutput(out.PkScript); scriptHex != "" {
+				outputs[k].ScriptHex = scriptHex
+			}
+		}
 	}
 
 	indexerTx := &indexer.Transaction{
@@ -1775,6 +1794,11 @@ func (c *Client) convertBtcTxToIndexerTx(tx *wire.MsgTx) *indexer.Transaction {
 		outputs[k] = &indexer.Output{
 			Address: address,
 			Amount:  amount,
+		}
+		if indexer.SwapIndexEnabled() {
+			if scriptHex, _ := indexer.MatchSwapOutput(out.PkScript); scriptHex != "" {
+				outputs[k].ScriptHex = scriptHex
+			}
 		}
 	}
 
@@ -1829,6 +1853,13 @@ func (c *Client) convertBlockBatch(block *btcjson.GetBlockVerboseResult, height 
 			outputs[k] = &indexer.Output{
 				Address: address,
 				Amount:  amount,
+			}
+			if indexer.SwapIndexEnabled() {
+				if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
+					if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+						outputs[k].ScriptHex = scriptHex
+					}
+				}
 			}
 			if find := addressIncome[address]; find != nil {
 				addressIncome[address] = append(find, &indexer.Income{TxID: tx.Txid, Index: strconv.Itoa(k), Value: amount})

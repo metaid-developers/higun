@@ -3,6 +3,7 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,7 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 		spender string
 	}
 	var inputs []inputRef
+	var swapInputs []inputRef
 	for _, tx := range block.Transactions {
 		if tx == nil {
 			continue
@@ -91,15 +93,30 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 				continue
 			}
 			rb.IncomeData[address] = append(rb.IncomeData[address], common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x), out.Amount, blockTimeStr}, "@"))
+			// Swap whitelist rows this block created must roll back with it.
+			if out.ScriptHex != "" && idx.swapStore != nil {
+				if scriptHash := swapScriptHashOf(out.ScriptHex); scriptHash != "" {
+					point := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x)}, ":")
+					if rb.SwapIncomeData == nil {
+						rb.SwapIncomeData = make(map[string][]string)
+					}
+					rb.SwapIncomeData[swapIncomeKeyPrefix+scriptHash] = append(rb.SwapIncomeData[swapIncomeKeyPrefix+scriptHash],
+						common.ConcatBytesOptimized([]string{point, out.Amount, strconv.FormatInt(blockHeight, 10), out.ScriptHex}, "@"))
+					rb.SwapPointKeys = append(rb.SwapPointKeys, point)
+				}
+			}
 		}
 		for _, in := range tx.Inputs {
 			if in == nil || strings.HasPrefix(in.TxPoint, zeroTxid+":") {
 				continue // coinbase: nothing to un-spend
 			}
 			inputs = append(inputs, inputRef{point: in.TxPoint, spender: tx.ID})
+			if idx.swapStore != nil {
+				swapInputs = append(swapInputs, inputRef{point: in.TxPoint, spender: tx.ID})
+			}
 		}
 	}
-	if len(inputs) == 0 {
+	if len(inputs) == 0 && len(swapInputs) == 0 {
 		return rb, nil
 	}
 
@@ -141,6 +158,28 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 				outpoint = canonical
 			}
 			rb.SpendData[address] = append(rb.SpendData[address], common.ConcatBytesOptimized([]string{outpoint, blockTimeStr, pointTxMap[point]}, "@"))
+		}
+	}
+
+	// Swap spend rows: every input whose prevout has a swap p: row gets its
+	// spend ledger row rolled back too. The p: rows of same-block parents
+	// are still present here (DoDelete runs after this builder).
+	if idx.swapStore != nil && len(swapInputs) > 0 {
+		points := make([]string, 0, len(swapInputs))
+		for _, in := range swapInputs {
+			points = append(points, in.point)
+		}
+		swapPoints, swapErr := idx.resolveSwapPointsBatch(points, 4)
+		if swapErr != nil {
+			log.Printf("[SwapRollback] resolve swap spend points for block %d failed: %v (swap spend rows left in place)", blockHeight, swapErr)
+		} else if len(swapPoints) > 0 {
+			heightStr := strconv.FormatInt(blockHeight, 10)
+			rb.SwapSpendData = make(map[string][]string, len(swapPoints))
+			for point, scriptHash := range swapPoints {
+				key := swapSpendKeyPrefix + scriptHash
+				rb.SwapSpendData[key] = append(rb.SwapSpendData[key],
+					common.ConcatBytesOptimized([]string{point, pointTxMap[point], heightStr}, "@"))
+			}
 		}
 	}
 	return rb, nil
@@ -324,6 +363,30 @@ func (idx *UTXOIndexer) DoDelete(block *Block) error {
 	if len(spends) > 0 {
 		if err := idx.spendStore.BatchDeleteByMap(spends); err != nil {
 			return fmt.Errorf("batch delete failed: %w", err)
+		}
+	}
+
+	// MVC swap whitelist rows created by this block: drop the outpoint
+	// metadata, then remove the exact income/spend ledger segments. Empty on
+	// the archive-fallback rollback path (swap rows are not archived), which
+	// leaves stale swap rows behind — reindex cleans those up.
+	if idx.swapStore != nil && len(block.SwapPointKeys) > 0 {
+		pointKeys := make([]string, len(block.SwapPointKeys))
+		for i, point := range block.SwapPointKeys {
+			pointKeys[i] = swapPointKeyPrefix + point
+		}
+		if err := idx.swapStore.BatchDelete(pointKeys); err != nil {
+			return fmt.Errorf("swap point batch delete failed: %w", err)
+		}
+	}
+	if idx.swapStore != nil && len(block.SwapIncomeData) > 0 {
+		if err := idx.swapStore.BatchDeleteByMap(block.SwapIncomeData); err != nil {
+			return fmt.Errorf("swap income batch delete failed: %w", err)
+		}
+	}
+	if idx.swapStore != nil && len(block.SwapSpendData) > 0 {
+		if err := idx.swapStore.BatchDeleteByMap(block.SwapSpendData); err != nil {
+			return fmt.Errorf("swap spend batch delete failed: %w", err)
 		}
 	}
 

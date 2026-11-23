@@ -36,7 +36,13 @@ type Server struct {
 	startMempoolCleanerFn func()
 	rebuildMempoolFn      func() error
 	getTxDetailFn         func(string) (*blockchain.TxDetail, error)
-	walletGatewayEnabled  bool
+	// Swap data-layer injectable fetchers (MVC tx raw/broadcast, later proof
+	// and the whitelisted-script UTXO index), mirroring getTxDetailFn's test seam.
+	getRawTxHexFn    func(string) (string, string, error)
+	broadcastTxHexFn func(string) (string, error)
+	getTxProofFn     func(string) (*blockchain.TxMerkleProof, error)
+	getSwapUTXOsFn   func(scripthash, txid string, includeSpent, includeMempool bool) ([]indexer.SwapUTXO, error)
+	walletGatewayEnabled bool
 }
 
 func NewServer(indexer *indexer.UTXOIndexer, metaStore *storage.MetaStore, stopCh <-chan struct{}) *Server {
@@ -91,6 +97,13 @@ func (s *Server) setupRoutes() {
 	s.Router.GET("/rich-list", s.getRichList)
 	s.Router.GET("/balance/patrol/status", s.getBalancePatrolStatus)
 	s.Router.GET("/tx/:txid", s.getTxDetail)
+	// MVC swap data layer (docs/swap-pool-data-requirements.md): R2 raw tx,
+	// R3 broadcast, R1 SPV proof; the R4 whitelisted-script UTXO index
+	// registers alongside these.
+	s.Router.GET("/mvc/tx/:txid/raw", s.getMvcRawTx)
+	s.Router.POST("/mvc/broadcast", s.broadcastMvcTx)
+	s.Router.GET("/mvc/tx/:txid/proof", s.getMvcTxProof)
+	s.Router.GET("/swap/utxos", s.getSwapUTXOs)
 }
 
 func (s *Server) EnableWalletGateway(cfg wallet.Config) error {
