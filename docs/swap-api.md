@@ -75,7 +75,7 @@ swap_script_hashes:        # 完整锁定脚本 sha256 的 hex 列表（64 hex/�
   - "<sha256(script) hex>"
 swap_codehashes:           # 脚本代码前缀 hash160 的 hex 列表（40 hex/项），同一合约不同实例共用
   - "<hash160(code) hex>"
-swap_code_tail_len: 147    # swap 合约的 DATA_LEN（字节）；代码前缀 = script[:len-DATA_LEN]
+swap_code_tail_len: 207    # swap 合约的 DATA_LEN（字节）；代码前缀 = script[:len-DATA_LEN]（示例已勘误：207=swap池，147=token）
 ```
 
 - **codehash 口径**（与 mvcswap-core `tslib/tokenSwapProto.ts` 的 `getScriptCodeHash` 完全同构，已对照本地仓库源码核实）：MetaContract 布局中可变状态位于距脚本**尾部**定长偏移的数据段内，故 `code = script[:len-DATA_LEN]`、`codeHash = hash160(code)`（ripemd160(sha256)）。`swap_code_tail_len` 即 mvcswap-core tslib proto 里的 `DATA_OFFSET`（`getDataLen()`，单位字节）。**已知值：tokenSwapProto（V2 swap，MVP 布局）= 207；swapV2Proto（range 池）= 384**；自研合约实例按其 proto 常量配置。**配置 swap_codehashes 时必填**，缺省则 codehash 分支禁用并告警（错误尾长会匹配到错误实例，宁可不用）。参考：token-core 的 FT proto 是另一套布局（DATA_LEN=147），两者不可混用。
@@ -153,3 +153,25 @@ GET /swap/utxos?txid=<txid>&includeMempool=1              // 不带 scripthash �
 - 归档回退路径的 reorg 回滚不含 swap 行清理（§4.4）。
 - 未实现 R4b：池子 reserves/feeRate 解析、`GET /swap/pool/:swapId/utxo` 不在本期范围；scriptHex 已返回，swap 服务用 mvcswap-core tslib 解析。
 - `gettxoutproof` 依赖节点的 merkle 证明能力（MVC 节点兼容 BTC RPC 族）；若目标节点禁用该 RPC，R1 返回 502。
+
+
+---
+
+## 附：需求文档终审（metaid.market，2026-11-24，主网验证收官后）
+
+mvcswap-core 主网验证弧线已完整闭合（genesis→建池→addLiquidity→swap 全部上链），据此复审本需求与实现：
+
+| 需求 | 终审结论 |
+|---|---|
+| R1 merkle proof | **对 swap 解锁非必需**（sCrypt TxOutputProof 用 112B 扩展 txid 结构，从 raw tx 本地计算，无需区块头/merkle 分支）。实现无害，保留为可选能力，不阻塞合并 |
+| R2 raw tx（含 mempool）| ✅ 必需且正确 —— 我们整个验证弧线依赖同语义（0-conf 链式广播） |
+| R3 broadcast | ✅ 必需且正确（返回节点 txid） |
+| R4a 白名单索引 | ✅ P0 修复正确（`code=script[:len-DATA_LEN]`+配置化尾长）。**已用主网真实池子脚本对拍通过**（TestSwapCodehashMainnetVector，脚本=tx 111e063a out0，codehash=84c4452c…，尾长 207；且该 codehash 经证明跨池状态不变） |
+| R4b 池状态解析 | 维持由 swap 服务用 tslib 解析（我们已验证 getSwapInfo 可直接读主网池子储备） |
+| R6 txid 口径 | 防御性正确（我们实测 patched lib 的 v10 txid==节点 txid，别名路径不会触发，但保留无害） |
+
+**运维勘误**：本文档前文示例 `swap_code_tail_len: 147` 是 token 布局的值，**swap 池应配 207**（tokenSwapProto）。注意 codehash 白名单按合约族一种尾长配置；op 实例（MvcToToken/AddLiquidity/FetchToken）等其它合约请用 `swap_script_hashes`（sha256 全脚本）分支，天然免疫布局差异。
+
+**真池联调值（可直接用）**：`swap_codehashes: [84c4452c13885d1538977e500e47f767910c668c]`、`swap_code_tail_len: 207` —— 配置后 /swap/utxos 应能在确认后列出 tx 111e063a out0（当前池 UTXO，satoshis≈220,300−projFee）。
+
+**结论：修复符合最新情况，可合并**（--no-ff 进 main 前建议跑一次全量 go test，本次 indexer/mempool/api 三包全绿）。
