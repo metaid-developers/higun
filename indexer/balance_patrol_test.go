@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/metaid/utxo_indexer/config"
 	"github.com/metaid/utxo_indexer/storage"
@@ -119,5 +121,146 @@ func TestSampleKeysReturnsSeededKeys(t *testing.T) {
 		if !want[k] {
 			t.Fatalf("unknown key %q returned", k)
 		}
+	}
+}
+
+type fakeKnown struct {
+	known map[string]bool
+	errs  map[string]error
+}
+
+func (f *fakeKnown) TxKnown(txID string) (bool, error) {
+	if err, ok := f.errs[txID]; ok {
+		return false, err
+	}
+	return f.known[txID], nil
+}
+
+func TestCheckDroppedAddressClassifiesPhantom(t *testing.T) {
+	env := newBalanceIndexTestIndexer(t)
+	p := NewBalancePatrol(env, 0, 0, 0)
+	if err := env.addressStore.Set([]byte("addr1"), []byte("spenttx@0@500@1700000000,livetx@0@900@1700000001")); err != nil {
+		t.Fatalf("seed income: %v", err)
+	}
+	live := &fakeLiveness{live: map[string]bool{"livetx:0": true}}
+	known := &fakeKnown{known: map[string]bool{"spenttx": true, "livetx": true}}
+	drops := []ValidatorDrop{
+		{Address: "addr1", TxID: "spenttx", Vout: 0, Amount: 500, SeenAt: time.Now()},
+		{Address: "addr1", TxID: "livetx", Vout: 0, Amount: 900, SeenAt: time.Now()},
+	}
+
+	res := p.checkDroppedAddress(live, known, "addr1", drops)
+
+	if res.entriesChecked != 2 {
+		t.Fatalf("expected 2 entries checked, got %d", res.entriesChecked)
+	}
+	if res.driftFound != 1 || res.txUnknown != 0 {
+		t.Fatalf("expected 1 phantom 0 tx_unknown, got drift=%d unknown=%d", res.driftFound, res.txUnknown)
+	}
+	if len(res.samples) == 0 || !strings.Contains(res.samples[0], "[phantom]") {
+		t.Fatalf("expected [phantom] sample, got %v", res.samples)
+	}
+	if env.patrolDrops.depth() != 0 {
+		t.Fatalf("expected both drops adjudicated, queue depth %d", env.patrolDrops.depth())
+	}
+}
+
+func TestCheckDroppedAddressClassifiesTxUnknown(t *testing.T) {
+	env := newBalanceIndexTestIndexer(t)
+	p := NewBalancePatrol(env, 0, 0, 0)
+	if err := env.addressStore.Set([]byte("addr1"), []byte("olitx@0@500@1700000000")); err != nil {
+		t.Fatalf("seed income: %v", err)
+	}
+	live := &fakeLiveness{live: map[string]bool{}}
+	known := &fakeKnown{known: map[string]bool{}} // node cannot serve the tx
+	drops := []ValidatorDrop{{Address: "addr1", TxID: "olitx", Vout: 0, Amount: 500, SeenAt: time.Now()}}
+
+	res := p.checkDroppedAddress(live, known, "addr1", drops)
+
+	if res.driftFound != 0 {
+		t.Fatalf("tx_unknown must never be a phantom verdict, got drift=%d", res.driftFound)
+	}
+	if res.txUnknown != 1 {
+		t.Fatalf("expected 1 tx_unknown, got %d", res.txUnknown)
+	}
+	if len(res.samples) == 0 || !strings.Contains(res.samples[0], "[tx-unknown]") {
+		t.Fatalf("expected [tx-unknown] sample, got %v", res.samples)
+	}
+}
+
+func TestCheckDroppedAddressSkipsCoveredAndGone(t *testing.T) {
+	env := newBalanceIndexTestIndexer(t)
+	p := NewBalancePatrol(env, 0, 0, 0)
+	if err := env.addressStore.Set([]byte("addr1"), []byte("spenttx@0@500@1700000000")); err != nil {
+		t.Fatalf("seed income: %v", err)
+	}
+	if err := env.spendStore.Set([]byte("addr1"), []byte(",spenttx:0@1700000000@somebody")); err != nil {
+		t.Fatalf("seed spend: %v", err)
+	}
+	live := &fakeLiveness{live: map[string]bool{}}
+	known := &fakeKnown{known: map[string]bool{"spenttx": true}}
+	drops := []ValidatorDrop{
+		{Address: "addr1", TxID: "spenttx", Vout: 0, Amount: 500, SeenAt: time.Now()},
+		{Address: "addr1", TxID: "ghosttx", Vout: 3, Amount: 1, SeenAt: time.Now()},
+	}
+
+	res := p.checkDroppedAddress(live, known, "addr1", drops)
+
+	if res.entriesChecked != 0 || res.driftFound != 0 {
+		t.Fatalf("covered/stale drops must be skipped, got %+v", res)
+	}
+}
+
+func TestCheckDroppedAddressLiveVerdictCooldown(t *testing.T) {
+	env := newBalanceIndexTestIndexer(t)
+	p := NewBalancePatrol(env, 0, 0, 0)
+	if err := env.addressStore.Set([]byte("addr1"), []byte("livetx@0@900@1700000001")); err != nil {
+		t.Fatalf("seed income: %v", err)
+	}
+	live := &fakeLiveness{live: map[string]bool{"livetx:0": true}}
+	drops := []ValidatorDrop{{Address: "addr1", TxID: "livetx", Vout: 0, Amount: 900, SeenAt: time.Now()}}
+	known := &fakeKnown{known: map[string]bool{"livetx": true}}
+
+	res := p.checkDroppedAddress(live, known, "addr1", drops)
+	if res.driftFound != 0 || res.entriesChecked != 1 {
+		t.Fatalf("expected live verdict, got %+v", res)
+	}
+	// the adjudicated outpoint cools down: a fresh drop within the hour is suppressed
+	if env.patrolDrops.add(ValidatorDrop{Address: "addr1", TxID: "livetx", Vout: 0, Amount: 900, SeenAt: time.Now().Add(30 * time.Minute)}) {
+		t.Fatalf("re-drop within live cooldown must be suppressed")
+	}
+}
+
+func TestPatrolCyclePrioritizesQueueAndKeepsRandomSlice(t *testing.T) {
+	env := newBalanceIndexTestIndexer(t)
+	p := NewBalancePatrol(env, 0, 20, 30)
+	// random-slice addresses: one live candidate each
+	for i := 0; i < 8; i++ {
+		key := []byte("addr" + string(rune('A'+i)))
+		if err := env.addressStore.Set(key, []byte("tx@0@100@1700000000")); err != nil {
+			t.Fatalf("seed income: %v", err)
+		}
+	}
+	// queued phantom address (wallet-active: validator dropped its big row)
+	env.recordValidatorDrops("queuedAddr", []ValidatorDrop{{TxID: "phantomtx", Vout: 0, Amount: 500}})
+	if err := env.addressStore.Set([]byte("queuedAddr"), []byte("phantomtx@0@500@1700000000")); err != nil {
+		t.Fatalf("seed income: %v", err)
+	}
+
+	live := &fakeLiveness{live: map[string]bool{"tx:0": true}}
+	known := &fakeKnown{known: map[string]bool{"phantomtx": true}}
+	res := p.patrolCycle(live, known, 0)
+
+	if res.priorityAddresses != 1 {
+		t.Fatalf("expected the queued address checked first, got %d", res.priorityAddresses)
+	}
+	if res.driftFound != 1 {
+		t.Fatalf("expected the queued phantom confirmed, got drift=%d", res.driftFound)
+	}
+	if res.addressesSeen <= res.priorityAddresses {
+		t.Fatalf("random slice must still run, addresses=%d priority=%d", res.addressesSeen, res.priorityAddresses)
+	}
+	if env.patrolDrops.depth() != 0 {
+		t.Fatalf("expected queue drained, depth %d", env.patrolDrops.depth())
 	}
 }

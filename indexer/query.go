@@ -444,13 +444,23 @@ func (i *UTXOIndexer) filterConfirmedUTXOsWithValidator(address string, utxos []
 	}
 
 	filtered := make([]UTXO, 0, len(utxos))
+	var dropped []ValidatorDrop
 	for idx, utxo := range utxos {
 		if keep[idx] {
 			filtered = append(filtered, utxo)
+			continue
 		}
+		vout, perr := strconv.ParseUint(utxo.Index, 10, 32)
+		if perr != nil {
+			continue
+		}
+		dropped = append(dropped, ValidatorDrop{TxID: utxo.TxID, Vout: uint32(vout), Amount: int64(utxo.Amount)})
 	}
-	if dropped := len(utxos) - len(filtered); dropped > 0 {
-		log.Printf("[UTXO] filtered %d stale confirmed UTXOs via node gettxout validation", dropped)
+	if len(dropped) > 0 {
+		log.Printf("[UTXO] filtered %d stale confirmed UTXOs via node gettxout validation", len(dropped))
+		// feed the balance patrol's priority queue: these are exactly the
+		// candidate phantoms it should adjudicate first
+		i.recordValidatorDrops(address, dropped)
 	}
 	return filtered, nil
 }

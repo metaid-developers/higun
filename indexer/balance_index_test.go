@@ -153,6 +153,7 @@ func newBalanceIndexTestIndexer(t *testing.T) *UTXOIndexer {
 		spendStore:   spendStore,
 		balanceStore: balanceStore,
 		rankStore:    rankStore,
+		patrolDrops:  newPatrolDropQueue(),
 	}
 }
 

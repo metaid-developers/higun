@@ -77,6 +77,11 @@ type UTXOIndexer struct {
 	// /balance/patrol/status.
 	balancePatrol *BalancePatrol
 
+	// patrolDrops accumulates the outpoints the /utxos spentness validator
+	// dropped, for the balance patrol's priority sampling. Initialized with
+	// the indexer; only consumed when the patrol is enabled.
+	patrolDrops *patrolDropQueue
+
 	// balanceReplayGuard is armed at construction and consumed by the first
 	// non-reindex delta application: the block processed right after a
 	// restart may have had its deltas applied before the crash that lost the
@@ -116,6 +121,7 @@ func NewUTXOIndexer(params config.IndexerParams, utxoStore, addressStore *storag
 		metaStore:       metaStore,
 		spendStore:      spendStore,
 		memUTXOMaxCount: maxCount,
+		patrolDrops:     newPatrolDropQueue(),
 	}
 	// The first block indexed after this process starts may have already had
 	// its balance deltas applied before the previous run died; route it
