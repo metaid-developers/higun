@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -376,6 +377,12 @@ func (p *BalancePatrol) checkAddress(live OutpointLiveness, addr string, incomeR
 	if len(outpoints) == 0 {
 		return res
 	}
+	// Sort before windowing: parsePatrolIncome returns a map, so without an
+	// explicit order the rotating window below would be a random subset each
+	// cycle — the same hot candidate could be re-verified forever while
+	// others never come up. A fixed order makes the rotation actually cover
+	// the whole candidate list deterministically.
+	sort.Strings(outpoints)
 	// Rotate the verified window per cycle so repeated runs eventually cover
 	// the whole candidate list of a long-tail address.
 	start := int(cycle % int64(len(outpoints)))
