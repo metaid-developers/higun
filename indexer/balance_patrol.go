@@ -28,6 +28,15 @@ type OutpointLiveness interface {
 	OutpointLive(txID string, vout uint32) (bool, error)
 }
 
+// TxKnownOracle reports whether the node can serve a transaction at all.
+// Optional patrol extension: pairs with OutpointLiveness to split
+// gettxout-null candidates into confirmed missed spends (tx known — null
+// proves spentness) and the undeterminable tx_unknown class
+// (txindex-incomplete history — null proves nothing, no phantom verdict).
+type TxKnownOracle interface {
+	TxKnown(txID string) (bool, error)
+}
+
 // BalancePatrolStatus is the JSON surface for /balance/patrol/status.
 type BalancePatrolStatus struct {
 	LastRunAt       int64    `json:"last_run_at"`
@@ -39,6 +48,16 @@ type BalancePatrolStatus struct {
 	DriftSamples    []string `json:"drift_samples"`
 	Running         bool     `json:"running"`
 	CumulativeDrift int64    `json:"cumulative_drift_found"`
+
+	// Priority-queue fields: the /utxos validator feeds the outpoints it
+	// drops (node disagrees with history) into the patrol queue; those are
+	// verified before random sampling. TxUnknownClassified counts
+	// gettxout-null candidates whose tx the node cannot serve — recorded,
+	// never phantom verdicts.
+	QueueDepth          int   `json:"queue_depth"`
+	PriorityAddresses   int   `json:"priority_addresses_checked"`
+	TxUnknownClassified int   `json:"tx_unknown_classified"`
+	CumulativeTxUnknown int64 `json:"cumulative_tx_unknown_found"`
 }
 
 // balancePatrol on the indexer lets the API server surface its status.
@@ -83,10 +102,26 @@ func (i *UTXOIndexer) StartBalancePatrol(interval time.Duration, addressesPerRun
 	if i.balanceStore == nil || i.addressStore == nil || i.spendStore == nil {
 		return nil, errors.New("balance patrol disabled: stores not configured")
 	}
+	known, _ := i.spendNodeResolver.(TxKnownOracle)
 	p := NewBalancePatrol(i, interval, addressesPerRun, rpcBudgetPerAddr)
 	i.balancePatrol = p
-	go p.loop(live)
+	go p.loop(live, known)
 	return p, nil
+}
+
+// recordValidatorDrops feeds the patrol's priority queue with the outpoints
+// the /utxos spentness validator dropped. Cheap by construction: the drops
+// were already computed while serving the query.
+func (i *UTXOIndexer) recordValidatorDrops(address string, drops []ValidatorDrop) {
+	if i == nil || i.patrolDrops == nil || len(drops) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, d := range drops {
+		d.Address = address
+		d.SeenAt = now
+		i.patrolDrops.add(d)
+	}
 }
 
 func (p *BalancePatrol) PatrolStatus() BalancePatrolStatus {
@@ -99,7 +134,7 @@ func (p *BalancePatrol) Stop() {
 	close(p.stopCh)
 }
 
-func (p *BalancePatrol) loop(live OutpointLiveness) {
+func (p *BalancePatrol) loop(live OutpointLiveness, known TxKnownOracle) {
 	t := time.NewTicker(p.interval)
 	defer t.Stop()
 	for {
@@ -107,12 +142,12 @@ func (p *BalancePatrol) loop(live OutpointLiveness) {
 		case <-p.stopCh:
 			return
 		case <-t.C:
-			p.runOnce(live)
+			p.runOnce(live, known)
 		}
 	}
 }
 
-func (p *BalancePatrol) runOnce(live OutpointLiveness) {
+func (p *BalancePatrol) runOnce(live OutpointLiveness, known TxKnownOracle) {
 	p.mu.Lock()
 	if p.status.Running {
 		p.mu.Unlock()
@@ -128,7 +163,7 @@ func (p *BalancePatrol) runOnce(live OutpointLiveness) {
 	}()
 
 	startedAt := time.Now()
-	st := p.patrolCycle(live, startedAt.Unix())
+	st := p.patrolCycle(live, known, startedAt.Unix())
 
 	p.mu.Lock()
 	p.status.LastRunAt = startedAt.Unix()
@@ -139,29 +174,61 @@ func (p *BalancePatrol) runOnce(live OutpointLiveness) {
 	p.status.RPCErrors = st.rpcErrors
 	p.status.DriftSamples = st.samples
 	p.status.CumulativeDrift += int64(st.driftFound)
+	p.status.QueueDepth = p.idx.patrolDrops.depth()
+	p.status.PriorityAddresses = st.priorityAddresses
+	p.status.TxUnknownClassified = st.txUnknown
+	p.status.CumulativeTxUnknown += int64(st.txUnknown)
 	p.mu.Unlock()
 
 	if st.driftFound > 0 {
-		log.Printf("[BalancePatrol] DRIFT DETECTED: %d phantom candidates across %d sampled addresses (%d entries checked, %d rpc errors). Samples: %v — run tools/repair_unresolved_dust for the affected addresses.",
-			st.driftFound, st.addressesSeen, st.entriesChecked, st.rpcErrors, st.samples)
+		log.Printf("[BalancePatrol] DRIFT DETECTED: %d phantom candidates across %d sampled addresses (%d priority, %d entries checked, %d tx_unknown, %d rpc errors). Samples: %v — run tools/repair_unresolved_dust for the affected addresses.",
+			st.driftFound, st.addressesSeen, st.priorityAddresses, st.entriesChecked, st.txUnknown, st.rpcErrors, st.samples)
 	} else {
 		log.Printf("[BalancePatrol] clean: %d addresses, %d entries verified, %d rpc errors", st.addressesSeen, st.entriesChecked, st.rpcErrors)
 	}
 }
 
 type patrolResult struct {
-	addressesSeen  int
-	entriesChecked int
-	driftFound     int
-	rpcErrors      int
-	samples        []string
+	addressesSeen     int
+	priorityAddresses int
+	txUnknown         int
+	entriesChecked    int
+	driftFound        int
+	rpcErrors         int
+	samples           []string
 }
 
-// patrolCycle samples addresses from the income store and verifies a bounded
-// window of each address's unspent candidates against the node.
-func (p *BalancePatrol) patrolCycle(live OutpointLiveness, cycle int64) patrolResult {
+// patrolCycle verifies first the addresses the /utxos validator flagged
+// (queue), then an unbiased random slice that keeps dormant addresses —
+// which never trigger validator drops — in rotation.
+func (p *BalancePatrol) patrolCycle(live OutpointLiveness, known TxKnownOracle, cycle int64) patrolResult {
 	res := patrolResult{}
-	for _, addr := range p.idx.addressStore.SampleKeys(randomStartKey(cycle), p.addressesPerRun) {
+	priorityBudget := p.addressesPerRun - p.randomReserve()
+	if p.idx.patrolDrops != nil && priorityBudget > 0 {
+		for n := 0; n < priorityBudget; n++ {
+			select {
+			case <-p.stopCh:
+				return res
+			default:
+			}
+			addr, drops, ok := p.idx.patrolDrops.takeAddress(p.rpcBudgetPerAddr)
+			if !ok {
+				break
+			}
+			d := p.checkDroppedAddress(live, known, addr, drops)
+			res.addressesSeen++
+			res.priorityAddresses++
+			res.entriesChecked += d.entriesChecked
+			res.driftFound += d.driftFound
+			res.rpcErrors += d.rpcErrors
+			res.txUnknown += d.txUnknown
+			res.samples = append(res.samples, d.samples...)
+			if len(res.samples) > 10 {
+				res.samples = res.samples[:10]
+			}
+		}
+	}
+	for _, addr := range p.idx.addressStore.SampleKeys(randomStartKey(cycle), p.randomReserve()) {
 		select {
 		case <-p.stopCh:
 			return res
@@ -198,8 +265,98 @@ func (p *BalancePatrol) patrolCycle(live OutpointLiveness, cycle int64) patrolRe
 type addressDrift struct {
 	entriesChecked int
 	driftFound     int
+	txUnknown      int
 	rpcErrors      int
 	samples        []string
+}
+
+// checkDroppedAddress re-adjudicates the outpoints the /utxos validator
+// dropped for one address. Per candidate: one gettxout, plus one
+// getrawtransaction when null and a tx-known oracle is available.
+//   - live on the node → transient race, short cooldown
+//   - not live, tx known, still uncovered by the spend row → confirmed
+//     phantom drift (day cooldown)
+//   - not live, tx unknown → undeterminable, counted separately (day
+//     cooldown), never a phantom verdict
+func (p *BalancePatrol) checkDroppedAddress(live OutpointLiveness, known TxKnownOracle, addr string, drops []ValidatorDrop) addressDrift {
+	res := addressDrift{}
+	now := time.Now()
+	// Re-read the history pair so a spend recorded since the drop — or a
+	// rewritten row — is respected: the validator snapshot can be stale.
+	incomeRaw, err := p.idx.addressStore.Get([]byte(addr))
+	if errors.Is(err, storage.ErrNotFound) {
+		return res
+	} else if err != nil {
+		log.Printf("[BalancePatrol] read income row for %s: %v", addr, err)
+		return res
+	}
+	spendRaw, err := p.idx.spendStore.Get([]byte(addr))
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		log.Printf("[BalancePatrol] read spend row for %s: %v", addr, err)
+		return res
+	}
+	entries := parsePatrolIncome(incomeRaw)
+	spendSet := parsePatrolSpend(spendRaw)
+
+	for _, drop := range drops {
+		select {
+		case <-p.stopCh:
+			return res
+		default:
+		}
+		outpoint := drop.TxID + ":" + strconv.FormatUint(uint64(drop.Vout), 10)
+		entry, inHistory := entries[outpoint]
+		if !inHistory {
+			continue // row rewritten since the drop; nothing to adjudicate
+		}
+		if _, covered := spendSet[outpoint]; covered {
+			continue // spend recorded since the drop; the drop was transient
+		}
+		res.entriesChecked++
+		l, err := live.OutpointLive(drop.TxID, drop.Vout)
+		if err != nil {
+			res.rpcErrors++
+			continue
+		}
+		if l {
+			p.idx.patrolDrops.adjudicate(addr, outpoint, verdictLive, now)
+			continue
+		}
+		if known != nil {
+			k, kerr := known.TxKnown(drop.TxID)
+			if kerr != nil {
+				res.rpcErrors++
+				continue // stays queued for the next cycle
+			}
+			if !k {
+				res.txUnknown++
+				p.idx.patrolDrops.adjudicate(addr, outpoint, verdictTxUnknown, now)
+				if len(res.samples) < 5 {
+					res.samples = append(res.samples, addr+" "+outpoint+" ("+strconv.FormatInt(entry.amount, 10)+" sat) [tx-unknown]")
+				}
+				continue
+			}
+		}
+		res.driftFound++
+		p.idx.patrolDrops.adjudicate(addr, outpoint, verdictPhantom, now)
+		if len(res.samples) < 5 {
+			res.samples = append(res.samples, addr+" "+outpoint+" ("+strconv.FormatInt(entry.amount, 10)+" sat) [phantom]")
+		}
+	}
+	return res
+}
+
+// randomReserve keeps at least a quarter of each cycle (never fewer than 5
+// addresses) on unbiased random sampling so dormant addresses stay covered.
+func (p *BalancePatrol) randomReserve() int {
+	reserve := p.addressesPerRun / 4
+	if reserve < 5 {
+		reserve = 5
+	}
+	if reserve > p.addressesPerRun {
+		reserve = p.addressesPerRun
+	}
+	return reserve
 }
 
 // checkAddress verifies a rotating window of the address's unspent candidates

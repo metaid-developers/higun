@@ -2,9 +2,11 @@ package blockchain
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/metaid/utxo_indexer/config"
 )
 
@@ -68,4 +70,35 @@ func (c *Client) OutpointLive(txID string, index uint32) (bool, error) {
 		return false, err
 	}
 	return out != nil, nil
+}
+
+// TxKnown reports whether the node can serve the transaction at all
+// (getrawtransaction succeeds vs transaction-not-found). The balance patrol
+// pairs it with OutpointLive to split gettxout-null candidates into
+// confirmed missed spends (tx known: null proves spentness) and the
+// undeterminable tx_unknown class (txindex-incomplete history: null proves
+// nothing). RPC failures surface as errors so a node hiccup is never
+// mistaken for "unknown". Uses the raw getrawtransaction form — patrol
+// outpoints come from confirmed income rows, already keyed by the
+// node-known public txid, so no alias resolution is involved here.
+func (c *Client) TxKnown(txID string) (bool, error) {
+	if c == nil || c.rpcClient == nil {
+		return false, fmt.Errorf("rpc client not initialized")
+	}
+	txHash, err := chainhash.NewHashFromStr(txID)
+	if err != nil {
+		return false, fmt.Errorf("invalid txid: %w", err)
+	}
+	idParam, mErr := json.Marshal(txHash.String())
+	if mErr != nil {
+		return false, fmt.Errorf("marshal transaction hash parameter: %w", mErr)
+	}
+	_, rpcErr := c.rpcClient.RawRequest("getrawtransaction", []json.RawMessage{idParam})
+	if rpcErr == nil {
+		return true, nil
+	}
+	if isTransactionNotFoundRPCError(rpcErr) {
+		return false, nil
+	}
+	return false, rpcErr
 }
