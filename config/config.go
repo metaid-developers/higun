@@ -137,10 +137,21 @@ type Config struct {
 	SwapScriptHashes  []string `yaml:"swap_script_hashes"`
 	SwapCodehashes    []string `yaml:"swap_codehashes"`
 	SwapCodeTailLen   int      `yaml:"swap_code_tail_len"`
+	// MVC Orderbook V2 合约族白名单索引（支持多组 codehash + tail_len）
+	OrderbookIndexEnabled bool                      `yaml:"orderbook_index_enabled"`
+	OrderbookContracts    []OrderbookContractConfig `yaml:"orderbook_contracts"`
 	RPC                               RPCConfig           `yaml:"rpc"`
 	Wallet                            WalletGatewayConfig `yaml:"wallet"`
 	Diagnostics                       DiagnosticsConfig   `yaml:"diagnostics"`
 	MemoryBudget                      MemoryBudgetConfig  `yaml:"memory_budget"`
+}
+
+// OrderbookContractConfig describes one whitelisted MetaContract family for
+// MVC Orderbook V2 indexing (code = script[:len-TailLen], codehash = hash160(code)).
+type OrderbookContractConfig struct {
+	Name     string `yaml:"name"`
+	Codehash string `yaml:"codehash"`
+	TailLen  int    `yaml:"tail_len"`
 }
 
 func (c *Config) GetChainParams() (*chaincfg.Params, error) {

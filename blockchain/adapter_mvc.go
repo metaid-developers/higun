@@ -593,6 +593,11 @@ func (a *MVCAdapter) convertMVCTxToIndexerTx(tx *bsvwire.MsgTx) *indexer.Transac
 				outputs[i].ScriptHex = scriptHex
 			}
 		}
+		if outputs[i].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+			if scriptHex, _ := indexer.MatchOrderbookOutput(out.PkScript); scriptHex != "" {
+				outputs[i].ScriptHex = scriptHex
+			}
+		}
 	}
 
 	nodeTxID := tx.TxHash().String()

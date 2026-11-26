@@ -80,6 +80,7 @@ const (
 	DBDirInvalidNftOutpoint            = "invalid_nft_outpoint"
 	DBDirCarrier                       = "carrier"
 	DBDirSwap                          = "swap"
+	DBDirOrderbook                     = "orderbook"
 )
 
 var (
@@ -289,6 +290,10 @@ const (
 	// Swap data layer (MVC swap pool whitelist index): outpoint->scripthash
 	// point map plus per-scripthash income/spend ledgers.
 	StoreTypeSwap
+
+	// Orderbook V2 data layer (MVC orderbook contract family index):
+	// outpoint->codehash point map plus per-codehash income/spend ledgers.
+	StoreTypeOrderbook
 )
 
 func (t StoreType) String() string {
@@ -309,6 +314,8 @@ func (t StoreType) String() string {
 		return DBDirCarrier
 	case StoreTypeSwap:
 		return DBDirSwap
+	case StoreTypeOrderbook:
+		return DBDirOrderbook
 	default:
 		return fmt.Sprintf("store_type_%d", int(t))
 	}
@@ -514,6 +521,8 @@ func NewPebbleStoreWithOptions(params config.IndexerParams, dataDir string, stor
 			dbPath = filepath.Join(dataDir, DBDirCarrier, fmt.Sprintf("shard_%d", i))
 		case StoreTypeSwap:
 			dbPath = filepath.Join(dataDir, DBDirSwap, fmt.Sprintf("shard_%d", i))
+		case StoreTypeOrderbook:
+			dbPath = filepath.Join(dataDir, DBDirOrderbook, fmt.Sprintf("shard_%d", i))
 		}
 		// Create parent directories if needed
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {

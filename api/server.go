@@ -41,7 +41,9 @@ type Server struct {
 	getRawTxHexFn    func(string) (string, string, error)
 	broadcastTxHexFn func(string) (string, error)
 	getTxProofFn     func(string) (*blockchain.TxMerkleProof, error)
-	getSwapUTXOsFn   func(scripthash, txid string, includeSpent, includeMempool bool) ([]indexer.SwapUTXO, error)
+	getSwapUTXOsFn       func(scripthash, txid string, includeSpent, includeMempool bool) ([]indexer.SwapUTXO, error)
+	getOrderbookUTXOsFn  func(codehash, cursor string, limit int, includeSpent, includeMempool bool) (*indexer.OrderbookUTXOsPage, error)
+	getOrderbookEventsFn func(afterSeq uint64, limit int) (*indexer.OrderbookEventsPage, error)
 	walletGatewayEnabled bool
 }
 
@@ -104,6 +106,9 @@ func (s *Server) setupRoutes() {
 	s.Router.POST("/mvc/broadcast", s.broadcastMvcTx)
 	s.Router.GET("/mvc/tx/:txid/proof", s.getMvcTxProof)
 	s.Router.GET("/swap/utxos", s.getSwapUTXOs)
+	// MVC Orderbook V2 contract-family UTXO index and monotonic event stream.
+	s.Router.GET("/orderbook/utxos", s.getOrderbookUTXOs)
+	s.Router.GET("/orderbook/events", s.getOrderbookEvents)
 }
 
 func (s *Server) EnableWalletGateway(cfg wallet.Config) error {

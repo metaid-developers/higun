@@ -44,6 +44,7 @@ type UTXOIndexer struct {
 	carrierStore            *storage.PebbleStore
 	carrierGate             *storage.BloomGate
 	swapStore               *storage.PebbleStore // MVC swap whitelist index (docs/swap-pool-data-requirements.md R4a)
+	orderbookStore          *storage.PebbleStore // MVC orderbook V2 contract-family index
 	metaStore               *storage.MetaStore
 	bootstrapBalanceIndexFn func() error
 	mu                      sync.RWMutex
@@ -642,6 +643,13 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 			swapPointRows = make(map[string][]string, 4)
 			swapIncomeRows = make(map[string][]string, 4)
 		}
+		var obPointRows, obIncomeRows map[string][]string
+		var obIncomeDelKeys []string
+		var obCreatedEvents []OrderbookEvent
+		if i.orderbookStore != nil {
+			obPointRows = make(map[string][]string, 4)
+			obIncomeRows = make(map[string][]string, 4)
+		}
 		for i := start; i < end; i++ {
 			tx := block.Transactions[i]
 			for x, out := range tx.Outputs {
@@ -669,6 +677,36 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 							ScriptHex:  out.ScriptHex,
 						}, swapPointRows, swapIncomeRows)
 						swapIncomeDelKeys = append(swapIncomeDelKeys, incomeDelKey)
+					}
+				}
+				// Orderbook contract-family hit: record outpoint, codehash income
+				// ledger row, mempool retirement key, and incremental event.
+				if out.ScriptHex != "" && obPointRows != nil {
+					if codeHash := MatchOrderbookScriptHex(out.ScriptHex); codeHash != "" {
+						point := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x)}, ":")
+						obDelKey := accumulateOrderbookIncome(obIncomeUpdate{
+							Point:     point,
+							Codehash:  codeHash,
+							Amount:    out.Amount,
+							Height:    strconv.FormatInt(blockHeight, 10),
+							ScriptHex: out.ScriptHex,
+						}, obPointRows, obIncomeRows)
+						obIncomeDelKeys = append(obIncomeDelKeys, obDelKey)
+						var sats uint64
+						if amountErr == nil && amount > 0 {
+							sats = uint64(amount)
+						}
+						obCreatedEvents = append(obCreatedEvents, OrderbookEvent{
+							Type:      "created",
+							Codehash:  codeHash,
+							TxID:      tx.ID,
+							Vout:      x,
+							Satoshis:  sats,
+							ScriptHex: out.ScriptHex,
+							Height:    blockHeight,
+							Mempool:   false,
+							Timestamp: block.BlockTime,
+						})
 					}
 				}
 				// 只在BlockFilesEnabled时才累积到allBlock（避免内存泄露）
@@ -899,6 +937,60 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 		swapPointRows = nil
 		swapIncomeRows = nil
 		swapIncomeDelKeys = nil
+
+		// Orderbook contract-family index: persist confirmed outpoints & income
+		// rows, retire mempool orderbook records, and emit incremental events.
+		if i.orderbookStore != nil && (len(obPointRows) > 0 || len(obIncomeRows) > 0) {
+			if len(obPointRows) > 0 {
+				if err := i.orderbookStore.BulkSetMapConcurrent(&obPointRows, workers); err != nil {
+					errMsg := syslogs.ErrLog{
+						Height:       block.Height,
+						BlockHash:    block.BlockHash,
+						ErrType:      "OrderbookPointBulkSet",
+						Timestamp:    time.Now().Unix(),
+						ErrorMessage: err.Error(),
+					}
+					syslogs.InsertErrLog(errMsg)
+					return 0, 0, fmt.Errorf("failed to write orderbook point rows: %w", err)
+				}
+			}
+			if len(obIncomeRows) > 0 {
+				if err := i.orderbookStore.BulkMergeMapConcurrent(&obIncomeRows, workers); err != nil {
+					errMsg := syslogs.ErrLog{
+						Height:       block.Height,
+						BlockHash:    block.BlockHash,
+						ErrType:      "OrderbookIncomeBulkMerge",
+						Timestamp:    time.Now().Unix(),
+						ErrorMessage: err.Error(),
+					}
+					syslogs.InsertErrLog(errMsg)
+					return 0, 0, fmt.Errorf("failed to merge orderbook income rows: %w", err)
+				}
+			}
+		}
+		if len(obIncomeDelKeys) > 0 && i.mempoolManager != nil && !reindex && blockHeight > CleanedHeight {
+			if om, ok := i.mempoolManager.(OrderbookMempoolManager); ok {
+				if err := om.BatchDeleteOrderbookIncome(obIncomeDelKeys); err != nil {
+					log.Printf("Failed to delete mempool orderbook income records: %v", err)
+				}
+				for _, delKey := range obIncomeDelKeys {
+					if idx := strings.IndexByte(delKey, '_'); idx > 0 {
+						if err := om.DeleteOrderbookPoint(delKey[idx+1:]); err != nil {
+							log.Printf("Failed to delete mempool orderbook point %s: %v", delKey[idx+1:], err)
+						}
+					}
+				}
+			}
+		}
+		if !reindex && len(obCreatedEvents) > 0 {
+			for _, ev := range obCreatedEvents {
+				RecordOrderbookEvent(ev)
+			}
+		}
+		obPointRows = nil
+		obIncomeRows = nil
+		obIncomeDelKeys = nil
+		obCreatedEvents = nil
 
 		// Immediately clean up memory for current batch
 		for k := range txMap {
@@ -1284,6 +1376,50 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 			}
 		}
 
+		// Orderbook contract-family spends: route each resolved point to its
+		// codehash spend ledger.
+		var obSpendRows map[string][]string
+		var obSpendDelKeys []string
+		var obSpentEvents []OrderbookEvent
+		if i.orderbookStore != nil && len(batchPoints) > 0 {
+			obPoints, obErr := i.resolveOrderbookPointsBatch(batchPoints, workers)
+			if obErr != nil {
+				errMsg := syslogs.ErrLog{
+					Height:       block.Height,
+					BlockHash:    block.BlockHash,
+					ErrType:      "OrderbookPointResolve",
+					Timestamp:    time.Now().Unix(),
+					ErrorMessage: obErr.Error(),
+				}
+				syslogs.InsertErrLog(errMsg)
+				return 0, fmt.Errorf("failed to resolve orderbook points: %w", obErr)
+			}
+			if len(obPoints) > 0 {
+				obSpendRows = make(map[string][]string, len(obPoints))
+				for point, codeHash := range obPoints {
+					spender := pointTxMap[point]
+					delKey := accumulateOrderbookSpend(obSpendUpdate{
+						Point:    point,
+						Codehash: codeHash,
+						Spender:  spender,
+						Height:   strconv.FormatInt(blockHeight, 10),
+					}, obSpendRows)
+					obSpendDelKeys = append(obSpendDelKeys, delKey)
+					prevTxid, prevVout, _ := parseOutpoint(point)
+					obSpentEvents = append(obSpentEvents, OrderbookEvent{
+						Type:      "spent",
+						Codehash:  codeHash,
+						TxID:      prevTxid,
+						Vout:      prevVout,
+						SpentBy:   spender,
+						Height:    blockHeight,
+						Mempool:   false,
+						Timestamp: block.BlockTime,
+					})
+				}
+			}
+		}
+
 		//add time
 		deleteKeys, spendRows := buildSpendRecordSegments(addressResult, pointTxMap, canonicalRewrites, blockTimeStr)
 		//log.Printf(">>>[processSpend] finish QueryUTXOAddresses")
@@ -1330,6 +1466,36 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 		}
 		swapSpendRows = nil
 		swapSpendDelKeys = nil
+
+		// Orderbook spend ledger rows + retire matching mempool orderbook spends.
+		if len(obSpendRows) > 0 {
+			if err := i.orderbookStore.BulkMergeMapConcurrent(&obSpendRows, workers); err != nil {
+				errMsg := syslogs.ErrLog{
+					Height:       block.Height,
+					BlockHash:    block.BlockHash,
+					ErrType:      "OrderbookSpendBulkMerge",
+					Timestamp:    time.Now().Unix(),
+					ErrorMessage: err.Error(),
+				}
+				syslogs.InsertErrLog(errMsg)
+				return 0, fmt.Errorf("failed to merge orderbook spend rows: %w", err)
+			}
+		}
+		if len(obSpendDelKeys) > 0 && i.mempoolManager != nil && !reindex && blockHeight > CleanedHeight {
+			if om, ok := i.mempoolManager.(OrderbookMempoolManager); ok {
+				if err := om.BatchDeleteOrderbookSpend(obSpendDelKeys); err != nil {
+					log.Printf("Failed to delete mempool orderbook spend records: %v", err)
+				}
+			}
+		}
+		if !reindex && len(obSpentEvents) > 0 {
+			for _, ev := range obSpentEvents {
+				RecordOrderbookEvent(ev)
+			}
+		}
+		obSpendRows = nil
+		obSpendDelKeys = nil
+		obSpentEvents = nil
 
 		// 只在第一个batch且数据库查询超过0.5秒时打印详细信息
 		if batchIndex == 0 && dbQueryTime.Seconds() > 0.5 {
@@ -1414,9 +1580,12 @@ type Block struct {
 	// (DoDelete) to retire exactly what indexIncome wrote. Not archived in
 	// blockfiles: the chain-rebuilt rollback path is the primary and only
 	// consumer.
-	SwapIncomeData map[string][]string
-	SwapSpendData  map[string][]string
-	SwapPointKeys  []string
+	SwapIncomeData      map[string][]string
+	SwapSpendData       map[string][]string
+	SwapPointKeys       []string
+	OrderbookIncomeData map[string][]string
+	OrderbookSpendData  map[string][]string
+	OrderbookPointKeys  []string
 }
 
 func (b *Block) Validate() error {
@@ -1469,12 +1638,16 @@ func (i *UTXOIndexer) ResetConfirmedHistoryForReindex() error {
 		{name: "balance", store: i.balanceStore},
 		{name: "rank", store: i.rankStore},
 		{name: "swap", store: i.swapStore},
+		{name: "orderbook", store: i.orderbookStore},
 	}
 
 	for _, item := range stores {
 		if err := clearStore(item.store); err != nil {
 			return fmt.Errorf("clear %s store: %w", item.name, err)
 		}
+	}
+	if i.orderbookStore != nil {
+		TriggerOrderbookEventReset()
 	}
 
 	i.memUTXO.Range(func(key, _ interface{}) bool {
