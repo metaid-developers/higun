@@ -48,6 +48,17 @@ rpc:
                            # 已知值: mvcswap-core tokenSwapProto(V2 swap)=207、swapV2Proto(range)=384，
                            # 自研合约实例按其 proto 常量配置；代码前缀 = script[:len-DATA_LEN]，配 codehashes 时必填
 
+# MVC Orderbook V2 合约族索引与单调增量事件流（GET /orderbook/utxos, GET /orderbook/events）
+# 仅 chain: mvc 生效，支持多合约 (codehash, tail_len) 配置；未启用时零开销。
+# orderbook_index_enabled: true
+# orderbook_contracts:
+#   - name: "order_ask_v2"
+#     codehash: "2704a8071b898b895b6d7bac3158959cea17c6d7"
+#     tail_len: 150
+#   - name: "order_bid_v2"
+#     codehash: "fdf3bc81875c241e4bb58c54fe3272ad6bbccebc"
+#     tail_len: 150
+
 
 diagnostics:
   enabled: false

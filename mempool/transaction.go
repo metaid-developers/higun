@@ -36,6 +36,12 @@ type MempoolManager struct {
 	MempoolSwapPointDB  *storage.SimpleDB
 	swapDBsEnabled      bool
 	swapStore           *storage.PebbleStore // confirmed swap point map for prevout attribution
+	// MVC Orderbook V2 contract-family mempool ledgers (mempool/orderbook.go).
+	MempoolOrderbookIncomeDB *storage.SimpleDB
+	MempoolOrderbookSpendDB  *storage.SimpleDB
+	MempoolOrderbookPointDB  *storage.SimpleDB
+	obDBsEnabled             bool
+	orderbookStore           *storage.PebbleStore
 	chainCfg        *chaincfg.Params
 	chainClient     *blockchain.Client // Node client for read-only address fallbacks
 	zmqClient       []*ZMQClient
@@ -101,6 +107,8 @@ func NewMempoolManager(basePath string, utxoStore *storage.PebbleStore, carrierS
 
 	// Open the MVC swap whitelist ledgers when configured (mempool/swap.go).
 	m.initSwapDBs()
+	// Open the MVC orderbook V2 ledgers when configured (mempool/orderbook.go).
+	m.initOrderbookDBs()
 
 	// Create ZMQ client, no longer passing db
 	m.zmqClient = NewZMQClient(zmqAddress, nil)
@@ -143,6 +151,15 @@ func (m *MempoolManager) Stop() {
 	if m.MempoolSwapPointDB != nil {
 		m.MempoolSwapPointDB.Close()
 	}
+	if m.MempoolOrderbookIncomeDB != nil {
+		m.MempoolOrderbookIncomeDB.Close()
+	}
+	if m.MempoolOrderbookSpendDB != nil {
+		m.MempoolOrderbookSpendDB.Close()
+	}
+	if m.MempoolOrderbookPointDB != nil {
+		m.MempoolOrderbookPointDB.Close()
+	}
 }
 
 // HandleRawTransaction processes raw transaction data
@@ -176,6 +193,12 @@ func (m *MempoolManager) HandleRawTransaction(topic string, data []byte) error {
 	}
 	if err = m.processSwapInputs(tx, timeStr); err != nil {
 		return fmt.Errorf("Failed to process swap inputs: %w", err)
+	}
+	if err = m.processOrderbookOutputs(tx, timeStr); err != nil {
+		return fmt.Errorf("Failed to process orderbook outputs: %w", err)
+	}
+	if err = m.processOrderbookInputs(tx, timeStr); err != nil {
+		return fmt.Errorf("Failed to process orderbook inputs: %w", err)
 	}
 
 	// 4. Mark inscription carriers while the tx is still unconfirmed — the
@@ -639,7 +662,11 @@ func (m *MempoolManager) ReconcileStaleEntries(bcClient interface{}, maxAge time
 	if swapErr != nil {
 		return 0, fmt.Errorf("Failed to reconcile stale swap mempool records: %w", swapErr)
 	}
-	removed = len(incomeKeys) + len(spendKeys) + swapRemoved
+	obRemoved, obErr := m.reconcileOrderbookStaleEntries(live, cutoff)
+	if obErr != nil {
+		return 0, fmt.Errorf("Failed to reconcile stale orderbook mempool records: %w", obErr)
+	}
+	removed = len(incomeKeys) + len(spendKeys) + swapRemoved + obRemoved
 	if removed > 0 {
 		log.Printf("ReconcileStaleEntries removed %d stale income and %d stale spend records absent from the node mempool", len(incomeKeys), len(spendKeys))
 	}
@@ -846,6 +873,7 @@ func (m *MempoolManager) CleanAllMempool() error {
 	m.MempoolIncomeDB = newIncomeDB
 	m.MempoolSpendDB = newSpendDB
 	m.rebuildSwapDBs()
+	m.rebuildOrderbookDBs()
 	zmqAddress := config.GlobalConfig.ZMQAddress
 	m.zmqClient = NewZMQClient(zmqAddress, nil)
 	// Add "rawtx" topic monitoring
@@ -943,6 +971,7 @@ func (m *MempoolManager) RebuildMempool() error {
 	m.MempoolIncomeDB = newIncomeDB
 	m.MempoolSpendDB = newSpendDB
 	m.rebuildSwapDBs()
+	m.rebuildOrderbookDBs()
 
 	// if zmqAddress != "" {
 	// 	log.Println("Recreating ZMQ client...")

@@ -1503,10 +1503,17 @@ func (c *Client) convertBlock(block *btcjson.GetBlockVerboseTxResult, height int
 					Address: address,
 					Amount:  amount,
 				}
-				if indexer.SwapIndexEnabled() {
+				if indexer.SwapIndexEnabled() || indexer.OrderbookIndexEnabled() {
 					if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
-						if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
-							outputs[k].ScriptHex = scriptHex
+						if indexer.SwapIndexEnabled() {
+							if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+								outputs[k].ScriptHex = scriptHex
+							}
+						}
+						if outputs[k].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+							if scriptHex, _ := indexer.MatchOrderbookOutput(scriptBytes); scriptHex != "" {
+								outputs[k].ScriptHex = scriptHex
+							}
 						}
 					}
 				}
@@ -1608,10 +1615,17 @@ func (c *Client) convertBlock(block *btcjson.GetBlockVerboseTxResult, height int
 				Address: address,
 				Amount:  amount,
 			}
-			if indexer.SwapIndexEnabled() {
+			if indexer.SwapIndexEnabled() || indexer.OrderbookIndexEnabled() {
 				if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
-					if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
-						outputs[k].ScriptHex = scriptHex
+					if indexer.SwapIndexEnabled() {
+						if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+							outputs[k].ScriptHex = scriptHex
+						}
+					}
+					if outputs[k].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+						if scriptHex, _ := indexer.MatchOrderbookOutput(scriptBytes); scriptHex != "" {
+							outputs[k].ScriptHex = scriptHex
+						}
 					}
 				}
 			}
@@ -1762,6 +1776,11 @@ func (c *Client) convertMvcTxToIndexerTx(tx *bsvwire.MsgTx) *indexer.Transaction
 				outputs[k].ScriptHex = scriptHex
 			}
 		}
+		if outputs[k].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+			if scriptHex, _ := indexer.MatchOrderbookOutput(out.PkScript); scriptHex != "" {
+				outputs[k].ScriptHex = scriptHex
+			}
+		}
 	}
 
 	indexerTx := &indexer.Transaction{
@@ -1797,6 +1816,11 @@ func (c *Client) convertBtcTxToIndexerTx(tx *wire.MsgTx) *indexer.Transaction {
 		}
 		if indexer.SwapIndexEnabled() {
 			if scriptHex, _ := indexer.MatchSwapOutput(out.PkScript); scriptHex != "" {
+				outputs[k].ScriptHex = scriptHex
+			}
+		}
+		if outputs[k].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+			if scriptHex, _ := indexer.MatchOrderbookOutput(out.PkScript); scriptHex != "" {
 				outputs[k].ScriptHex = scriptHex
 			}
 		}
@@ -1854,10 +1878,17 @@ func (c *Client) convertBlockBatch(block *btcjson.GetBlockVerboseResult, height 
 				Address: address,
 				Amount:  amount,
 			}
-			if indexer.SwapIndexEnabled() {
+			if indexer.SwapIndexEnabled() || indexer.OrderbookIndexEnabled() {
 				if scriptBytes, decodeErr := hex.DecodeString(out.ScriptPubKey.Hex); decodeErr == nil {
-					if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
-						outputs[k].ScriptHex = scriptHex
+					if indexer.SwapIndexEnabled() {
+						if scriptHex, _ := indexer.MatchSwapOutput(scriptBytes); scriptHex != "" {
+							outputs[k].ScriptHex = scriptHex
+						}
+					}
+					if outputs[k].ScriptHex == "" && indexer.OrderbookIndexEnabled() {
+						if scriptHex, _ := indexer.MatchOrderbookOutput(scriptBytes); scriptHex != "" {
+							outputs[k].ScriptHex = scriptHex
+						}
 					}
 				}
 			}

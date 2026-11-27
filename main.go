@@ -58,11 +58,11 @@ func main() {
 	if cfg.BlockInfoIndexer {
 		startBlockIndexer(cfg)
 	}
-	utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore, carrierGate, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
+	utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore, orderbookStore, carrierGate, bcClient, metaStore, mempoolMgr, err := initDb(cfg, params)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
-	defer closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore, bcClient, metaStore, mempoolMgr)
+	defer closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore, orderbookStore, bcClient, metaStore, mempoolMgr)
 	// Verify last indexed height
 	lastHeight, err := metaStore.Get([]byte("last_indexed_height"))
 	if err == nil {
@@ -113,6 +113,13 @@ func main() {
 			mempoolMgr.SetSwapStore(swapStore)
 		}
 		log.Printf("[Swap] whitelist index active: script_hashes=%d codehashes=%d code_tail_len=%d", len(cfg.SwapScriptHashes), len(cfg.SwapCodehashes), cfg.SwapCodeTailLen)
+	}
+	if orderbookStore != nil {
+		idx.SetOrderbookStore(orderbookStore)
+		if mempoolMgr != nil {
+			mempoolMgr.SetOrderbookStore(orderbookStore)
+		}
+		log.Printf("[Orderbook] contract-family index active: contracts=%d", len(cfg.OrderbookContracts))
 	}
 
 	// Set blockchain client for cache warmup
@@ -346,6 +353,11 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 		} else if cfg.SwapIndexEnabled {
 			log.Printf("[Swap] swap_index_enabled set but both whitelists are empty or invalid; swap index disabled")
 		}
+		if obMatcher := indexer.NewOrderbookScriptMatcher(cfg.OrderbookIndexEnabled, cfg.OrderbookContracts); obMatcher != nil {
+			indexer.SetOrderbookScriptMatcher(obMatcher)
+		} else if cfg.OrderbookIndexEnabled {
+			log.Printf("[Orderbook] orderbook_index_enabled set but orderbook_contracts is empty or invalid; orderbook index disabled")
+		}
 	}
 
 	// Create auto configuration
@@ -376,7 +388,7 @@ func startBlockIndexer(cfg *config.Config) {
 	go blockindexer.SaveBlockInfoData()
 	fmt.Println("blockindexer.IndexerInit success")
 }
-func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, carrierStore *storage.PebbleStore, swapStore *storage.PebbleStore, carrierGate *storage.BloomGate, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
+func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage.PebbleStore, addressStore *storage.PebbleStore, spendStore *storage.PebbleStore, balanceStore *storage.PebbleStore, rankStore *storage.PebbleStore, carrierStore *storage.PebbleStore, swapStore *storage.PebbleStore, orderbookStore *storage.PebbleStore, carrierGate *storage.BloomGate, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager, err error) {
 	common.InitBytePool(params.BytePoolSizeKB)
 	log.Println("common.InitBytePool success")
 	storage.DbInit(params)
@@ -440,6 +452,15 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 			log.Fatalf("Failed to initialize swap storage: %v", err)
 		}
 		log.Println("storage.NewPebbleStore swapStore success")
+	}
+
+	// MVC Orderbook V2 contract-family index store: zero overhead when disabled.
+	if cfg.Chain == config.ChainMVC && cfg.OrderbookIndexEnabled && indexer.OrderbookIndexEnabled() {
+		orderbookStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeOrderbook, cfg.ShardCount)
+		if err != nil {
+			log.Fatalf("Failed to initialize orderbook storage: %v", err)
+		}
+		log.Println("storage.NewPebbleStore orderbookStore success")
 	}
 
 	// In-memory bloom gate over the carrier keys: nearly every carrier lookup
@@ -521,7 +542,7 @@ func initDb(cfg *config.Config, params config.IndexerParams) (utxoStore *storage
 	}
 	return
 }
-func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager) {
+func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carrierStore, swapStore, orderbookStore *storage.PebbleStore, bcClient *blockchain.Client, metaStore *storage.MetaStore, mempoolMgr *mempool.MempoolManager) {
 	if mempoolMgr != nil {
 		log.Println("Close mempoolMgr")
 		mempoolMgr.Stop()
@@ -553,6 +574,10 @@ func closeDb(utxoStore, addressStore, spendStore, balanceStore, rankStore, carri
 	if swapStore != nil {
 		log.Println("Close swapStore")
 		swapStore.Close()
+	}
+	if orderbookStore != nil {
+		log.Println("Close orderbookStore")
+		orderbookStore.Close()
 	}
 	if bcClient != nil {
 		log.Println("Close bcClient")

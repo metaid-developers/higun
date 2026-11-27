@@ -74,6 +74,7 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 	}
 	var inputs []inputRef
 	var swapInputs []inputRef
+	var obInputs []inputRef
 	for _, tx := range block.Transactions {
 		if tx == nil {
 			continue
@@ -89,6 +90,19 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 			// Same row formats as indexIncome so DoDelete's segment deletes
 			// and carrier cleanup match what was written at index time.
 			rb.UtxoData[tx.ID] = append(rb.UtxoData[tx.ID], common.ConcatBytesOptimized([]string{address, out.Amount, blockTimeStr, strconv.Itoa(x)}, "@"))
+			// Orderbook contract outputs have custom locking scripts (often errAddress),
+			// so capture rollback rows before the errAddress skip.
+			if out.ScriptHex != "" && idx.orderbookStore != nil {
+				if codeHash := MatchOrderbookScriptHex(out.ScriptHex); codeHash != "" {
+					point := common.ConcatBytesOptimized([]string{tx.ID, strconv.Itoa(x)}, ":")
+					if rb.OrderbookIncomeData == nil {
+						rb.OrderbookIncomeData = make(map[string][]string)
+					}
+					rb.OrderbookIncomeData[obIncomeKeyPrefix+codeHash] = append(rb.OrderbookIncomeData[obIncomeKeyPrefix+codeHash],
+						common.ConcatBytesOptimized([]string{point, out.Amount, strconv.FormatInt(blockHeight, 10), out.ScriptHex}, "@"))
+					rb.OrderbookPointKeys = append(rb.OrderbookPointKeys, point)
+				}
+			}
 			if address == "errAddress" {
 				continue
 			}
@@ -114,9 +128,12 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 			if idx.swapStore != nil {
 				swapInputs = append(swapInputs, inputRef{point: in.TxPoint, spender: tx.ID})
 			}
+			if idx.orderbookStore != nil {
+				obInputs = append(obInputs, inputRef{point: in.TxPoint, spender: tx.ID})
+			}
 		}
 	}
-	if len(inputs) == 0 && len(swapInputs) == 0 {
+	if len(inputs) == 0 && len(swapInputs) == 0 && len(obInputs) == 0 {
 		return rb, nil
 	}
 
@@ -178,6 +195,26 @@ func (idx *UTXOIndexer) buildRollbackBlockFromChain(blockHeight int64) (*Block, 
 			for point, scriptHash := range swapPoints {
 				key := swapSpendKeyPrefix + scriptHash
 				rb.SwapSpendData[key] = append(rb.SwapSpendData[key],
+					common.ConcatBytesOptimized([]string{point, pointTxMap[point], heightStr}, "@"))
+			}
+		}
+	}
+	// Orderbook spend rows: every input whose prevout has an orderbook p: row
+	// gets its spend ledger row rolled back too.
+	if idx.orderbookStore != nil && len(obInputs) > 0 {
+		points := make([]string, 0, len(obInputs))
+		for _, in := range obInputs {
+			points = append(points, in.point)
+		}
+		obPoints, obErr := idx.resolveOrderbookPointsBatch(points, 4)
+		if obErr != nil {
+			log.Printf("[OrderbookRollback] resolve orderbook spend points for block %d failed: %v", blockHeight, obErr)
+		} else if len(obPoints) > 0 {
+			heightStr := strconv.FormatInt(blockHeight, 10)
+			rb.OrderbookSpendData = make(map[string][]string, len(obPoints))
+			for point, codeHash := range obPoints {
+				key := obSpendKeyPrefix + codeHash
+				rb.OrderbookSpendData[key] = append(rb.OrderbookSpendData[key],
 					common.ConcatBytesOptimized([]string{point, pointTxMap[point], heightStr}, "@"))
 			}
 		}
@@ -389,6 +426,25 @@ func (idx *UTXOIndexer) DoDelete(block *Block) error {
 			return fmt.Errorf("swap spend batch delete failed: %w", err)
 		}
 	}
+	if idx.orderbookStore != nil && len(block.OrderbookPointKeys) > 0 {
+		pointKeys := make([]string, len(block.OrderbookPointKeys))
+		for i, point := range block.OrderbookPointKeys {
+			pointKeys[i] = obPointKeyPrefix + point
+		}
+		if err := idx.orderbookStore.BatchDelete(pointKeys); err != nil {
+			return fmt.Errorf("orderbook point batch delete failed: %w", err)
+		}
+	}
+	if idx.orderbookStore != nil && len(block.OrderbookIncomeData) > 0 {
+		if err := idx.orderbookStore.BatchDeleteByMap(block.OrderbookIncomeData); err != nil {
+			return fmt.Errorf("orderbook income batch delete failed: %w", err)
+		}
+	}
+	if idx.orderbookStore != nil && len(block.OrderbookSpendData) > 0 {
+		if err := idx.orderbookStore.BatchDeleteByMap(block.OrderbookSpendData); err != nil {
+			return fmt.Errorf("orderbook spend batch delete failed: %w", err)
+		}
+	}
 
 	if err := idx.updateConfirmedBalanceIndexes(balanceDeltas, false); err != nil {
 		return fmt.Errorf("rollback balance indexes failed: %w", err)
@@ -431,6 +487,9 @@ func (idx *UTXOIndexer) HandleReorg(fromHeight, toHeight int64, bcClient interfa
 		if err != nil {
 			return fmt.Errorf("failed to rebuild mempool: %w", err)
 		}
+	}
+	if idx.orderbookStore != nil {
+		TriggerOrderbookEventReset()
 	}
 
 	return nil
