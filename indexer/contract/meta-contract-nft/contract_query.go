@@ -826,7 +826,7 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByAddress(address, codeHash, genesis
 		}
 
 		tokenIndex, _ := strconv.ParseUint(utxo.TokenIndex, 10, 64)
-		price, _ := strconv.ParseUint("0", 10, 64) // TODO: Get price from mempool utxo
+		price, _ := strconv.ParseUint(utxo.Price, 10, 64)
 		value, _ := strconv.ParseInt(utxo.Value, 10, 64)
 		txIndex, _ := strconv.ParseInt(utxo.Index, 10, 64)
 
@@ -839,7 +839,7 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByAddress(address, codeHash, genesis
 			Genesis:         utxo.Genesis,
 			TokenIndex:      tokenIndex,
 			Price:           price,
-			ContractAddress: "", // TODO: Get from mempool
+			ContractAddress: utxo.ContractAddress,
 			Address:         address,
 			Height:          -1,
 			Flag:            fmt.Sprintf("%s_%s", utxo.TxID, utxo.Index),
@@ -1020,7 +1020,7 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByCodeHashGenesis(codeHash, genesis 
 		}
 
 		utxoTokenIndex, _ := strconv.ParseUint(utxo.TokenIndex, 10, 64)
-		price, _ := strconv.ParseUint("0", 10, 64) // TODO: Get price from mempool utxo
+		price, _ := strconv.ParseUint(utxo.Price, 10, 64)
 		value, _ := strconv.ParseInt(utxo.Value, 10, 64)
 		txIndex, _ := strconv.ParseInt(utxo.Index, 10, 64)
 
@@ -1033,7 +1033,7 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByCodeHashGenesis(codeHash, genesis 
 			Genesis:         utxo.Genesis,
 			TokenIndex:      utxoTokenIndex,
 			Price:           price,
-			ContractAddress: "", // TODO: Get from mempool
+			ContractAddress: utxo.ContractAddress,
 			Address:         utxo.Address,
 			Height:          -1,
 			Flag:            fmt.Sprintf("%s_%s", utxo.TxID, utxo.Index),

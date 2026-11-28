@@ -335,10 +335,10 @@ func (c *NftClient) GetMaxTxPerBatch() int {
 }
 
 // ParseContractNftInfo parses NFT information from script
-func ParseContractNftInfo(scriptHex string, params *chaincfg.Params) (*decoder.NFTUtxoInfo, *decoder.NFTSellUtxoInfo, string, error) {
+func ParseContractNftInfo(scriptHex string, params *chaincfg.Params) (*decoder.NFTUtxoInfo, *decoder.NFTSellUtxoInfo, *decoder.NFTSellFtUtxoInfo, string, error) {
 	scriptBytes, err := hex.DecodeString(scriptHex)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, nil, "", err
 	}
 
 	contractTypeStr := ""
@@ -347,19 +347,26 @@ func ParseContractNftInfo(scriptHex string, params *chaincfg.Params) (*decoder.N
 		contractTypeStr = "nft"
 		nftUtxoInfo, err := decoder.ExtractNFTUtxoInfo(scriptBytes, params)
 		if err != nil {
-			return nil, nil, "", err
+			return nil, nil, nil, "", err
 		}
-		return nftUtxoInfo, nil, contractTypeStr, nil
+		return nftUtxoInfo, nil, nil, contractTypeStr, nil
 	} else if contractType == decoder.ContractTypeNftSell {
 		contractTypeStr = "nft_sell"
 		nftsellUtxoInfo, err := decoder.ExtractNFTSellUtxoInfo(scriptBytes, params)
 		if err != nil {
-			return nil, nil, "", err
+			return nil, nil, nil, "", err
 		}
-		return nil, nftsellUtxoInfo, contractTypeStr, nil
+		return nil, nftsellUtxoInfo, nil, contractTypeStr, nil
+	} else if contractType == decoder.ContractTypeNftSellFt {
+		contractTypeStr = "nft_sell_ft"
+		nftSellFtUtxoInfo, err := decoder.ExtractNFTSellFtUtxoInfo(scriptBytes, params)
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		return nil, nil, nftSellFtUtxoInfo, contractTypeStr, nil
 	} else {
 		contractTypeStr = "unknown"
-		return nil, nil, contractTypeStr, nil
+		return nil, nil, nil, contractTypeStr, nil
 	}
 }
 
@@ -391,7 +398,7 @@ func (c *NftClient) convertMvcTxToContractNftTx(tx *bsvwire.MsgTx, height int, t
 		amount := strconv.FormatInt(out.Value, 10)
 
 		// Parse NFT-related information
-		nftInfo, nftsellUtxoInfo, contractTypeStr, err := ParseContractNftInfo(scriptHex, c.params)
+		nftInfo, nftsellUtxoInfo, nftSellFtUtxoInfo, contractTypeStr, err := ParseContractNftInfo(scriptHex, c.params)
 		if err != nil {
 			continue // Parse failed, skip
 		}
@@ -433,6 +440,26 @@ func (c *NftClient) convertMvcTxToContractNftTx(tx *bsvwire.MsgTx, height int, t
 				ContractAddress: nftsellUtxoInfo.ContractAddress,
 				NftAddress:      nftsellUtxoInfo.Address,
 				Price:           nftsellUtxoInfo.Price,
+			}
+			hasNftOutput = true
+		} else if contractTypeStr == "nft_sell_ft" {
+			if nftSellFtUtxoInfo == nil {
+				continue
+			}
+			output = &indexer.ContractNftOutput{
+				ContractType:    contractTypeStr,
+				Address:         address,
+				Value:           amount,
+				Index:           int64(k),
+				Height:          int64(height),
+				CodeHash:        nftSellFtUtxoInfo.CodeHash,
+				Genesis:         nftSellFtUtxoInfo.Genesis,
+				TokenIndex:      nftSellFtUtxoInfo.TokenIndex,
+				ContractAddress: nftSellFtUtxoInfo.ContractAddress,
+				NftAddress:      nftSellFtUtxoInfo.Address,
+				Price:           nftSellFtUtxoInfo.Price,
+				FtCodeHash:      nftSellFtUtxoInfo.FtCodeHash,
+				FtTokenID:       nftSellFtUtxoInfo.FtTokenID,
 			}
 			hasNftOutput = true
 		} else {

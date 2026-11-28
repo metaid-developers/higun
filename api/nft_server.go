@@ -60,6 +60,8 @@ func (s *NftServer) setupRoutes() {
 	s.router.GET("/nft/genesis/utxos", s.getNftGenesisUtxos)
 	s.router.GET("/nft/address/sell-utxos", s.getNftAddressSellUtxos)
 	s.router.GET("/nft/genesis/sell-utxos", s.getNftGenesisSellUtxos)
+	s.router.GET("/nft/market/genesis/listings", s.getNftMarketGenesisListings)
+	s.router.GET("/nft/market/address/listings", s.getNftMarketAddressListings)
 	s.router.GET("/nft/address/utxo-count", s.getNftAddressUtxoCount)
 	s.router.GET("/nft/address/summary", s.getNftAddressSummary)
 	s.router.GET("/nft/summary", s.getNftSummary)

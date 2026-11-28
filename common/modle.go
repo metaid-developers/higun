@@ -59,6 +59,8 @@ type NftUtxo struct {
 
 	Price           string
 	ContractAddress string
+	FtCodeHash      string
+	FtTokenID       string
 }
 
 // NftInfo struct definition

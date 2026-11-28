@@ -1228,8 +1228,17 @@ func (s *SimpleDB) GetAddressSellNftUtxoByKey(key string) (nftUtxoList []common.
 			if len(valueParts) > 8 {
 				utxo.Timestamp, _ = strconv.ParseInt(valueParts[8], 10, 64)
 			}
-			if len(valueParts) > 9 {
+			if len(valueParts) == 10 {
+				// space spend: ...@timestamp@usedTxId
 				utxo.UsedTxId = valueParts[9]
+			}
+			if len(valueParts) >= 11 {
+				// ft rows: ...@timestamp@ftCodeHash@ftTokenID[@usedTxId]
+				utxo.FtCodeHash = valueParts[9]
+				utxo.FtTokenID = valueParts[10]
+				if len(valueParts) > 11 {
+					utxo.UsedTxId = valueParts[11]
+				}
 			}
 		}
 		// Extract address from key (part after _)
@@ -1294,8 +1303,17 @@ func (s *SimpleDB) GetCodeHashGenesisSellNftUtxoByKey(key string) (nftUtxoList [
 			if len(valueParts) > 7 {
 				utxo.Timestamp, _ = strconv.ParseInt(valueParts[7], 10, 64)
 			}
-			if len(valueParts) > 8 {
+			if len(valueParts) == 9 {
+				// space spend: ...@timestamp@usedTxId
 				utxo.UsedTxId = valueParts[8]
+			}
+			if len(valueParts) >= 10 {
+				// ft rows: ...@timestamp@ftCodeHash@ftTokenID[@usedTxId]
+				utxo.FtCodeHash = valueParts[8]
+				utxo.FtTokenID = valueParts[9]
+				if len(valueParts) > 10 {
+					utxo.UsedTxId = valueParts[10]
+				}
 			}
 		}
 		// Extract codeHash@genesis from key prefix
