@@ -15,6 +15,7 @@ import (
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/config"
+	"github.com/metaid/utxo_indexer/contract/meta-contract/decoder"
 	"github.com/metaid/utxo_indexer/storage"
 )
 
@@ -885,6 +886,7 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 			nftUtxoAddress,
 				nftUtxoCodeHash,
 				nftUtxoGenesis,
+				nftUtxoSensibleId,
 				nftUtxoTokenIndex,
 				nftUtxoValue,
 				nftUtxoTokenSupply,
@@ -1328,6 +1330,56 @@ func (m *NftMempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.NftUtxo, 
 	return nil
 }
 
+
+// blockOutputToNftUtxo converts a block output into a mempool-cleaning NftUtxo.
+// Plain NFT outputs carry their fields in nftInfo; sell outputs (nft_sell /
+// nft_sell_ft) have no nftInfo — their fields come from the sell info, and the
+// address is the seller address so the mempool sell income rows keyed by it are
+// deleted by ProcessNewBlockTxs. Returns nil when the relevant info is missing.
+func blockOutputToNftUtxo(txid string, k int, address string, amount string, nftInfo *decoder.NFTUtxoInfo, nftSellInfo *decoder.NFTSellUtxoInfo, nftSellFtInfo *decoder.NFTSellFtUtxoInfo, contractType string) *common.NftUtxo {
+	base := common.NftUtxo{
+		ContractType: contractType,
+		Index:        strconv.Itoa(k),
+		UtxoId:       common.ConcatBytesOptimized([]string{txid, strconv.Itoa(k)}, ":"),
+		TxID:         txid,
+		Value:        amount,
+	}
+	switch contractType {
+	case "nft":
+		if nftInfo == nil {
+			return nil
+		}
+		base.Address = address
+		base.CodeHash = nftInfo.CodeHash
+		base.Genesis = nftInfo.Genesis
+		base.SensibleId = nftInfo.SensibleId
+		base.TokenIndex = strconv.FormatUint(nftInfo.TokenIndex, 10)
+		base.TokenSupply = strconv.FormatUint(nftInfo.TokenSupply, 10)
+		base.MetaTxId = nftInfo.MetaTxId
+		base.MetaOutputIndex = strconv.FormatUint(nftInfo.MetaOutputIndex, 10)
+		return &base
+	case "nft_sell":
+		if nftSellInfo == nil {
+			return nil
+		}
+		base.Address = nftSellInfo.Address
+		base.CodeHash = nftSellInfo.CodeHash
+		base.Genesis = nftSellInfo.Genesis
+		base.TokenIndex = strconv.FormatUint(nftSellInfo.TokenIndex, 10)
+		return &base
+	case "nft_sell_ft":
+		if nftSellFtInfo == nil {
+			return nil
+		}
+		base.Address = nftSellFtInfo.Address
+		base.CodeHash = nftSellFtInfo.CodeHash
+		base.Genesis = nftSellFtInfo.Genesis
+		base.TokenIndex = strconv.FormatUint(nftSellFtInfo.TokenIndex, 10)
+		return &base
+	}
+	return nil
+}
+
 // CleanByHeight cleans NFT mempool records by block height
 func (m *NftMempoolManager) CleanByHeight(height int, bcClient interface{}) error {
 	log.Printf("Start cleaning NFT mempool, processing to block height: %d", height)
@@ -1370,34 +1422,12 @@ func (m *NftMempoolManager) CleanByHeight(height int, bcClient interface{}) erro
 			amount := strconv.FormatInt(int64(math.Round(out.Value*1e8)), 10)
 
 			// Parse NFT related information
-			var nftUtxo *common.NftUtxo
 			nftInfo, nftSellInfo, nftSellFtInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(out.ScriptPubKey.Hex, m.chainCfg)
-			_ = nftSellInfo
-			_ = nftSellFtInfo
 			if err != nil {
 				continue
 			}
-			if contractTypeStr == "nft" || contractTypeStr == "nft_sell" {
-				nftUtxo = &common.NftUtxo{
-					ContractType:    contractTypeStr,
-					Index:           strconv.Itoa(k),
-					UtxoId:          common.ConcatBytesOptimized([]string{tx.Txid, strconv.Itoa(k)}, ":"),
-					TxID:            tx.Txid,
-					Address:         address,
-					Value:           amount,
-					CodeHash:        nftInfo.CodeHash,
-					Genesis:         nftInfo.Genesis,
-					SensibleId:      nftInfo.SensibleId,
-					TokenIndex:      strconv.FormatUint(nftInfo.TokenIndex, 10),
-					TokenSupply:     strconv.FormatUint(nftInfo.TokenSupply, 10),
-					MetaTxId:        nftInfo.MetaTxId,
-					MetaOutputIndex: strconv.FormatUint(nftInfo.MetaOutputIndex, 10),
-				}
-			} else {
-				continue
-			}
-
-			if nftInfo == nil {
+			nftUtxo := blockOutputToNftUtxo(tx.Txid, k, address, amount, nftInfo, nftSellInfo, nftSellFtInfo, contractTypeStr)
+			if nftUtxo == nil {
 				continue
 			}
 
