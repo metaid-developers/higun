@@ -1497,3 +1497,77 @@ func (s *NftServer) getDbAllCodeHashGenesisSellNftSpend(c *gin.Context) {
 		},
 	}, time.Now().UnixMilli()-startTime))
 }
+
+// getNftMarketGenesisListings gets merged (space+ft) market listings by codeHash and genesis
+func (s *NftServer) getNftMarketGenesisListings(c *gin.Context) {
+	startTime := time.Now().UnixMilli()
+	codeHash := c.Query("codeHash")
+	genesis := c.Query("genesis")
+
+	if codeHash == "" || genesis == "" {
+		c.JSONP(http.StatusBadRequest, respond.RespErr(errors.New("codeHash and genesis parameters are required"), time.Now().UnixMilli()-startTime, http.StatusBadRequest))
+		return
+	}
+
+	cursor, _ := strconv.Atoi(c.DefaultQuery("cursor", "0"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "100"))
+	if size < 1 {
+		size = 100
+	}
+	if size > 500 {
+		size = 500
+	}
+
+	listings, total, nextCursor, err := s.indexer.GetNftMarketListingsByGenesis(codeHash, genesis, cursor, size)
+	if err != nil {
+		c.JSONP(http.StatusInternalServerError, respond.RespErr(err, time.Now().UnixMilli()-startTime, http.StatusInternalServerError))
+		return
+	}
+
+	c.JSONP(http.StatusOK, respond.RespSuccess(respond.NftMarketListingsResponse{
+		CodeHash:   codeHash,
+		Genesis:    genesis,
+		Listings:   listings,
+		Total:      total,
+		Cursor:     cursor,
+		NextCursor: nextCursor,
+		Size:       size,
+	}, time.Now().UnixMilli()-startTime))
+}
+
+// getNftMarketAddressListings gets merged (space+ft) market listings by seller address
+func (s *NftServer) getNftMarketAddressListings(c *gin.Context) {
+	startTime := time.Now().UnixMilli()
+	address := c.Query("address")
+	if address == "" {
+		c.JSONP(http.StatusBadRequest, respond.RespErr(errors.New("address parameter is required"), time.Now().UnixMilli()-startTime, http.StatusBadRequest))
+		return
+	}
+
+	codeHash := c.Query("codeHash")
+	genesis := c.Query("genesis")
+
+	cursor, _ := strconv.Atoi(c.DefaultQuery("cursor", "0"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "100"))
+	if size < 1 {
+		size = 100
+	}
+	if size > 500 {
+		size = 500
+	}
+
+	listings, total, nextCursor, err := s.indexer.GetNftMarketListingsByAddress(address, codeHash, genesis, cursor, size)
+	if err != nil {
+		c.JSONP(http.StatusInternalServerError, respond.RespErr(err, time.Now().UnixMilli()-startTime, http.StatusInternalServerError))
+		return
+	}
+
+	c.JSONP(http.StatusOK, respond.RespSuccess(respond.NftMarketListingsResponse{
+		Address:    address,
+		Listings:   listings,
+		Total:      total,
+		Cursor:     cursor,
+		NextCursor: nextCursor,
+		Size:       size,
+	}, time.Now().UnixMilli()-startTime))
+}

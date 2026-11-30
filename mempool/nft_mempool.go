@@ -38,6 +38,16 @@ func (m *NftMempoolManager) GetSellNftUTXOsByCodeHashGenesis(codeHash string, ge
 	return m.getRawSellNftUTXOsByCodeHashGenesis(codeHash, genesis)
 }
 
+// GetSellFtNftUTXOsByAddress gets mempool FT-priced NFT sell UTXOs for specified address
+func (m *NftMempoolManager) GetSellFtNftUTXOsByAddress(address string, codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error) {
+	return m.getRawSellFtNftUTXOsByAddress(address, codeHash, genesis)
+}
+
+// GetSellFtNftUTXOsByCodeHashGenesis gets mempool FT-priced NFT sell UTXOs for specified codeHash and genesis
+func (m *NftMempoolManager) GetSellFtNftUTXOsByCodeHashGenesis(codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error) {
+	return m.getRawSellFtNftUTXOsByCodeHashGenesis(codeHash, genesis)
+}
+
 func (m *NftMempoolManager) GetNftInfo(codeHash string, genesis string, tokenIndex string) (*common.NftInfoModel, error) {
 	return m.getNftInfo(codeHash, genesis, tokenIndex)
 }
@@ -387,6 +397,72 @@ func (m *NftMempoolManager) getRawSellNftUTXOsByCodeHashGenesis(codeHash string,
 	}
 	// 2. Get spent UTXOs
 	spendList, err := m.mempoolCodeHashGenesisSellNftSpendStore.GetCodeHashGenesisSellNftUtxoByKey(key)
+	if err == nil {
+		for _, utxo := range spendList {
+			if _, ok := spentMap[utxo.UtxoId]; !ok {
+				spendUtxoList = append(spendUtxoList, utxo)
+				spentMap[utxo.UtxoId] = struct{}{}
+			}
+		}
+	}
+	return
+}
+
+// getRawSellFtNftUTXOsByAddress internal method, gets raw FT-priced NFT sell UTXO data by address
+func (m *NftMempoolManager) getRawSellFtNftUTXOsByAddress(address string, codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error) {
+	incomeMap := make(map[string]struct{})
+	spentMap := make(map[string]struct{})
+
+	incomeList, err := m.mempoolAddressSellFtNftIncomeStore.GetAddressSellNftUtxoByKey(address)
+	if err == nil {
+		for _, utxo := range incomeList {
+			if codeHash != "" && utxo.CodeHash != codeHash {
+				continue
+			}
+			if genesis != "" && utxo.Genesis != genesis {
+				continue
+			}
+			if _, ok := incomeMap[utxo.UtxoId]; !ok {
+				incomeUtxoList = append(incomeUtxoList, utxo)
+				incomeMap[utxo.UtxoId] = struct{}{}
+			}
+		}
+	}
+	spendList, err := m.mempoolAddressSellFtNftSpendStore.GetAddressSellNftUtxoByKey(address)
+	if err == nil {
+		for _, utxo := range spendList {
+			if codeHash != "" && utxo.CodeHash != codeHash {
+				continue
+			}
+			if genesis != "" && utxo.Genesis != genesis {
+				continue
+			}
+			if _, ok := spentMap[utxo.UtxoId]; !ok {
+				spendUtxoList = append(spendUtxoList, utxo)
+				spentMap[utxo.UtxoId] = struct{}{}
+			}
+		}
+	}
+	return
+}
+
+// getRawSellFtNftUTXOsByCodeHashGenesis internal method, gets raw FT-priced NFT sell UTXO data by codeHash and genesis
+func (m *NftMempoolManager) getRawSellFtNftUTXOsByCodeHashGenesis(codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error) {
+	incomeMap := make(map[string]struct{})
+	spentMap := make(map[string]struct{})
+
+	key := common.ConcatBytesOptimized([]string{codeHash, genesis}, "@")
+
+	incomeList, err := m.mempoolCodeHashGenesisSellFtNftIncomeStore.GetCodeHashGenesisSellNftUtxoByKey(key)
+	if err == nil {
+		for _, utxo := range incomeList {
+			if _, ok := incomeMap[utxo.UtxoId]; !ok {
+				incomeUtxoList = append(incomeUtxoList, utxo)
+				incomeMap[utxo.UtxoId] = struct{}{}
+			}
+		}
+	}
+	spendList, err := m.mempoolCodeHashGenesisSellFtNftSpendStore.GetCodeHashGenesisSellNftUtxoByKey(key)
 	if err == nil {
 		for _, utxo := range spendList {
 			if _, ok := spentMap[utxo.UtxoId]; !ok {

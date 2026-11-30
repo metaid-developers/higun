@@ -209,3 +209,15 @@ type NftCodeHashGenesisSellSpendResponse struct {
 		TotalPages  int `json:"total_pages"`
 	} `json:"pagination,omitempty"`
 }
+
+// NftMarketListingsResponse merged market listings response
+type NftMarketListingsResponse struct {
+	Address    string                    `json:"address,omitempty"`
+	CodeHash   string                    `json:"codeHash,omitempty"`
+	Genesis    string                    `json:"genesis,omitempty"`
+	Listings   []*nft.NftMarketListing `json:"listings"`
+	Total      int                       `json:"total"`
+	Cursor     int                       `json:"cursor"`
+	NextCursor int                       `json:"nextCursor"`
+	Size       int                       `json:"size"`
+}

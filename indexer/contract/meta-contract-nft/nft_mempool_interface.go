@@ -16,6 +16,12 @@ type NftMempoolManager interface {
 	// GetSellNftUTXOsByCodeHashGenesis gets NFT sell mempool UTXO for specified codeHash@genesis
 	GetSellNftUTXOsByCodeHashGenesis(codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error)
 
+	// GetSellFtNftUTXOsByAddress gets FT-priced NFT sell mempool UTXOs for specified address
+	GetSellFtNftUTXOsByAddress(address string, codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error)
+
+	// GetSellFtNftUTXOsByCodeHashGenesis gets FT-priced NFT sell mempool UTXOs for specified codeHash@genesis
+	GetSellFtNftUTXOsByCodeHashGenesis(codeHash string, genesis string) (incomeUtxoList []common.NftUtxo, spendUtxoList []common.NftUtxo, err error)
+
 	// GetNftInfo gets NFT information through contract code hash, genesis and token index
 	GetNftInfo(codeHash string, genesis string, tokenIndex string) (*common.NftInfoModel, error)
 

@@ -810,8 +810,8 @@ func (s *SimpleDB) IterateKeyValues(fn func(key []byte, value []byte) error) err
 }
 
 // GetByNftUTXO queries NFT addresses associated with UTXO ID
-// key: outpoint+address value: CodeHash@Genesis@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
-func (s *SimpleDB) GetByNftUTXO(utxoID string) (address string, codeHash string, genesis string, tokenIndex string, value string, tokenSupply string, metaTxId string, metaOutputIndex string, index string, err error) {
+// key: outpoint+address value: CodeHash@Genesis@SensibleId@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
+func (s *SimpleDB) GetByNftUTXO(utxoID string) (address string, codeHash string, genesis string, sensibleId string, tokenIndex string, value string, tokenSupply string, metaTxId string, metaOutputIndex string, index string, err error) {
 	// Use prefix query to find all matching keys
 	prefix := []byte(utxoID + "_")
 	// Create iterator
@@ -835,18 +835,19 @@ func (s *SimpleDB) GetByNftUTXO(utxoID string) (address string, codeHash string,
 			}
 
 			// Get value corresponding to key
-			// CodeHash@Genesis@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
+			// CodeHash@Genesis@SensibleId@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
 			valueData := string(iter.Value())
 			valueParts := strings.Split(valueData, "@")
-			if len(valueParts) >= 8 {
+			if len(valueParts) >= 9 {
 				codeHash = valueParts[0]
 				genesis = valueParts[1]
-				tokenIndex = valueParts[2]
-				index = valueParts[3]
-				value = valueParts[4]
-				tokenSupply = valueParts[5]
-				metaTxId = valueParts[6]
-				metaOutputIndex = valueParts[7]
+				sensibleId = valueParts[2]
+				tokenIndex = valueParts[3]
+				index = valueParts[4]
+				value = valueParts[5]
+				tokenSupply = valueParts[6]
+				metaTxId = valueParts[7]
+				metaOutputIndex = valueParts[8]
 			}
 			break
 		}
@@ -1228,8 +1229,17 @@ func (s *SimpleDB) GetAddressSellNftUtxoByKey(key string) (nftUtxoList []common.
 			if len(valueParts) > 8 {
 				utxo.Timestamp, _ = strconv.ParseInt(valueParts[8], 10, 64)
 			}
-			if len(valueParts) > 9 {
+			if len(valueParts) == 10 {
+				// space spend: ...@timestamp@usedTxId
 				utxo.UsedTxId = valueParts[9]
+			}
+			if len(valueParts) >= 11 {
+				// ft rows: ...@timestamp@ftCodeHash@ftTokenID[@usedTxId]
+				utxo.FtCodeHash = valueParts[9]
+				utxo.FtTokenID = valueParts[10]
+				if len(valueParts) > 11 {
+					utxo.UsedTxId = valueParts[11]
+				}
 			}
 		}
 		// Extract address from key (part after _)
@@ -1294,8 +1304,17 @@ func (s *SimpleDB) GetCodeHashGenesisSellNftUtxoByKey(key string) (nftUtxoList [
 			if len(valueParts) > 7 {
 				utxo.Timestamp, _ = strconv.ParseInt(valueParts[7], 10, 64)
 			}
-			if len(valueParts) > 8 {
+			if len(valueParts) == 9 {
+				// space spend: ...@timestamp@usedTxId
 				utxo.UsedTxId = valueParts[8]
+			}
+			if len(valueParts) >= 10 {
+				// ft rows: ...@timestamp@ftCodeHash@ftTokenID[@usedTxId]
+				utxo.FtCodeHash = valueParts[8]
+				utxo.FtTokenID = valueParts[9]
+				if len(valueParts) > 10 {
+					utxo.UsedTxId = valueParts[10]
+				}
 			}
 		}
 		// Extract codeHash@genesis from key prefix

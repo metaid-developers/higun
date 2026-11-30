@@ -42,6 +42,8 @@ const (
 	ContractTypeUnique
 	ContractTypeNFT
 	ContractTypeNftSell = 65536 + 1
+	// ContractTypeNftSellFt is an FT-priced NFT listing (proto type 102)
+	ContractTypeNftSellFt = 102
 )
 
 // GetContractType determines script type
@@ -57,6 +59,9 @@ func GetContractType(script []byte) ContractType {
 	}
 	if IsNftSellContract(script) {
 		return ContractTypeNftSell
+	}
+	if IsNftSellFtContract(script) {
+		return ContractTypeNftSellFt
 	}
 	return ContractTypeUnknown
 }

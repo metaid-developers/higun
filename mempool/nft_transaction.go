@@ -15,6 +15,7 @@ import (
 	"github.com/metaid/utxo_indexer/blockchain"
 	"github.com/metaid/utxo_indexer/common"
 	"github.com/metaid/utxo_indexer/config"
+	"github.com/metaid/utxo_indexer/contract/meta-contract/decoder"
 	"github.com/metaid/utxo_indexer/storage"
 )
 
@@ -26,10 +27,14 @@ type NftMempoolManager struct {
 	mempoolCodeHashGenesisNftIncomeStore *storage.SimpleDB    // Mempool codeHash@genesis NFT income database key: outpoint+codeHashGenesis, value: NftAddress@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp
 	mempoolCodeHashGenesisNftSpendStore  *storage.SimpleDB    // Mempool codeHash@genesis NFT spend database key: outpoint+codeHashGenesis, value: NftAddress@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@timestamp@usedTxId
 
-	mempoolAddressSellNftIncomeStore         *storage.SimpleDB // Mempool address sell NFT income database key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp
-	mempoolAddressSellNftSpendStore          *storage.SimpleDB // Mempool address sell NFT spend database key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@usedTxId
-	mempoolCodeHashGenesisSellNftIncomeStore *storage.SimpleDB // Mempool codeHash@genesis sell NFT income database key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp
-	mempoolCodeHashGenesisSellNftSpendStore  *storage.SimpleDB // Mempool codeHash@genesis sell NFT spend database key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@usedTxId
+	mempoolAddressSellNftIncomeStore           *storage.SimpleDB // Mempool address sell NFT income database key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp
+	mempoolAddressSellNftSpendStore            *storage.SimpleDB // Mempool address sell NFT spend database key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@usedTxId
+	mempoolCodeHashGenesisSellNftIncomeStore   *storage.SimpleDB // Mempool codeHash@genesis sell NFT income database key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp
+	mempoolCodeHashGenesisSellNftSpendStore    *storage.SimpleDB // Mempool codeHash@genesis sell NFT spend database key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@usedTxId
+	mempoolAddressSellFtNftIncomeStore         *storage.SimpleDB // key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@FtCodeHash@FtTokenID
+	mempoolAddressSellFtNftSpendStore          *storage.SimpleDB
+	mempoolCodeHashGenesisSellFtNftIncomeStore *storage.SimpleDB // key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@FtCodeHash@FtTokenID
+	mempoolCodeHashGenesisSellFtNftSpendStore  *storage.SimpleDB
 
 	contractNftInfoStore                 *storage.PebbleStore // Stores contract info key: codeHash@genesis@TokenIndex, value: sensibleId@tokenSupply@MetaTxId@MetaOutputIndex
 	contractNftSummaryInfoStore          *storage.PebbleStore // Stores contract summary info key: codeHash@genesis, value: sensibleId@tokenSupply@MetaTxId@MetaOutputIndex
@@ -314,33 +319,64 @@ func NewNftMempoolManager(basePath string,
 		return nil
 	}
 
+	mempoolAddressSellFtNftIncomeStore, err := storage.NewSimpleDB(basePath + "/mempool_address_sell_ft_nft_income")
+	if err != nil {
+		log.Printf("Failed to create NFT mempool address sell-ft NFT income database: %v", err)
+		return nil
+	}
+	mempoolAddressSellFtNftSpendStore, err := storage.NewSimpleDB(basePath + "/mempool_address_sell_ft_nft_spend")
+	if err != nil {
+		log.Printf("Failed to create NFT mempool address sell-ft NFT spend database: %v", err)
+		mempoolAddressSellFtNftIncomeStore.Close()
+		return nil
+	}
+	mempoolCodeHashGenesisSellFtNftIncomeStore, err := storage.NewSimpleDB(basePath + "/mempool_codehash_genesis_sell_ft_nft_income")
+	if err != nil {
+		log.Printf("Failed to create NFT mempool codeHash genesis sell-ft NFT income database: %v", err)
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		return nil
+	}
+	mempoolCodeHashGenesisSellFtNftSpendStore, err := storage.NewSimpleDB(basePath + "/mempool_codehash_genesis_sell_ft_nft_spend")
+	if err != nil {
+		log.Printf("Failed to create NFT mempool codeHash genesis sell-ft NFT spend database: %v", err)
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		return nil
+	}
+
 	m := &NftMempoolManager{
-		contractNftUtxoStore:                      contractNftUtxoStore,
-		mempoolAddressNftIncomeDB:                 mempoolAddressNftIncomeDB,
-		mempoolAddressNftSpendDB:                  mempoolAddressNftSpendDB,
-		mempoolCodeHashGenesisNftIncomeStore:      mempoolCodeHashGenesisNftIncomeStore,
-		mempoolCodeHashGenesisNftSpendStore:       mempoolCodeHashGenesisNftSpendStore,
-		mempoolAddressSellNftIncomeStore:          mempoolAddressSellNftIncomeStore,
-		mempoolAddressSellNftSpendStore:           mempoolAddressSellNftSpendStore,
-		mempoolCodeHashGenesisSellNftIncomeStore:  mempoolCodeHashGenesisSellNftIncomeStore,
-		mempoolCodeHashGenesisSellNftSpendStore:   mempoolCodeHashGenesisSellNftSpendStore,
-		mempoolContractNftInfoStore:               mempoolContractNftInfoStore,
-		mempoolContractNftSummaryInfoStore:        mempoolContractNftSummaryInfoStore,
-		mempoolContractNftGenesisStore:            mempoolContractNftGenesisStore,
-		mempoolContractNftGenesisOutputStore:      mempoolContractNftGenesisOutputStore,
-		mempoolContractNftGenesisUtxoStore:        mempoolContractNftGenesisUtxoStore,
-		contractNftInfoStore:                      contractNftInfoStore,
-		contractNftSummaryInfoStore:               contractNftSummaryInfoStore,
-		contractNftGenesisStore:                   contractNftGenesisStore,
-		contractNftGenesisOutputStore:             contractNftGenesisOutputStore,
-		contractNftGenesisUtxoStore:               contractNftGenesisUtxoStore,
-		mempoolAddressNftIncomeValidStore:         mempoolAddressNftIncomeValidStore,
-		mempoolCodeHashGenesisNftIncomeValidStore: mempoolCodeHashGenesisNftIncomeValidStore,
-		mempoolUncheckNftOutpointStore:            mempoolUncheckNftOutpointStore,
-		mempoolUsedNftIncomeStore:                 mempoolUsedNftIncomeStore,
-		mempoolVerifyTxStore:                      mempoolVerifyTxStore,
-		chainCfg:                                  chainCfg,
-		basePath:                                  basePath,
+		contractNftUtxoStore:                       contractNftUtxoStore,
+		mempoolAddressNftIncomeDB:                  mempoolAddressNftIncomeDB,
+		mempoolAddressNftSpendDB:                   mempoolAddressNftSpendDB,
+		mempoolCodeHashGenesisNftIncomeStore:       mempoolCodeHashGenesisNftIncomeStore,
+		mempoolCodeHashGenesisNftSpendStore:        mempoolCodeHashGenesisNftSpendStore,
+		mempoolAddressSellNftIncomeStore:           mempoolAddressSellNftIncomeStore,
+		mempoolAddressSellNftSpendStore:            mempoolAddressSellNftSpendStore,
+		mempoolCodeHashGenesisSellNftIncomeStore:   mempoolCodeHashGenesisSellNftIncomeStore,
+		mempoolCodeHashGenesisSellNftSpendStore:    mempoolCodeHashGenesisSellNftSpendStore,
+		mempoolAddressSellFtNftIncomeStore:         mempoolAddressSellFtNftIncomeStore,
+		mempoolAddressSellFtNftSpendStore:          mempoolAddressSellFtNftSpendStore,
+		mempoolCodeHashGenesisSellFtNftIncomeStore: mempoolCodeHashGenesisSellFtNftIncomeStore,
+		mempoolCodeHashGenesisSellFtNftSpendStore:  mempoolCodeHashGenesisSellFtNftSpendStore,
+		mempoolContractNftInfoStore:                mempoolContractNftInfoStore,
+		mempoolContractNftSummaryInfoStore:         mempoolContractNftSummaryInfoStore,
+		mempoolContractNftGenesisStore:             mempoolContractNftGenesisStore,
+		mempoolContractNftGenesisOutputStore:       mempoolContractNftGenesisOutputStore,
+		mempoolContractNftGenesisUtxoStore:         mempoolContractNftGenesisUtxoStore,
+		contractNftInfoStore:                       contractNftInfoStore,
+		contractNftSummaryInfoStore:                contractNftSummaryInfoStore,
+		contractNftGenesisStore:                    contractNftGenesisStore,
+		contractNftGenesisOutputStore:              contractNftGenesisOutputStore,
+		contractNftGenesisUtxoStore:                contractNftGenesisUtxoStore,
+		mempoolAddressNftIncomeValidStore:          mempoolAddressNftIncomeValidStore,
+		mempoolCodeHashGenesisNftIncomeValidStore:  mempoolCodeHashGenesisNftIncomeValidStore,
+		mempoolUncheckNftOutpointStore:             mempoolUncheckNftOutpointStore,
+		mempoolUsedNftIncomeStore:                  mempoolUsedNftIncomeStore,
+		mempoolVerifyTxStore:                       mempoolVerifyTxStore,
+		chainCfg:                                   chainCfg,
+		basePath:                                   basePath,
 	}
 
 	// Create ZMQ client
@@ -383,6 +419,18 @@ func (m *NftMempoolManager) Stop() {
 	}
 	if m.mempoolCodeHashGenesisSellNftSpendStore != nil {
 		m.mempoolCodeHashGenesisSellNftSpendStore.Close()
+	}
+	if m.mempoolAddressSellFtNftIncomeStore != nil {
+		m.mempoolAddressSellFtNftIncomeStore.Close()
+	}
+	if m.mempoolAddressSellFtNftSpendStore != nil {
+		m.mempoolAddressSellFtNftSpendStore.Close()
+	}
+	if m.mempoolCodeHashGenesisSellFtNftIncomeStore != nil {
+		m.mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+	}
+	if m.mempoolCodeHashGenesisSellFtNftSpendStore != nil {
+		m.mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 	}
 	if m.mempoolContractNftInfoStore != nil {
 		m.mempoolContractNftInfoStore.Close()
@@ -497,7 +545,7 @@ func (m *NftMempoolManager) processNftOutputs(tx *wire.MsgTx, timestamp int64) (
 		outputIndex := strconv.Itoa(i)
 		utxoID := txHash + ":" + outputIndex
 
-		nftUtxoInfo, nftSellUtxoInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(pkScriptStr, m.chainCfg)
+		nftUtxoInfo, nftSellUtxoInfo, nftSellFtUtxoInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(pkScriptStr, m.chainCfg)
 		if err != nil {
 			continue
 		}
@@ -680,7 +728,6 @@ func (m *NftMempoolManager) processNftOutputs(tx *wire.MsgTx, timestamp int64) (
 			codeHashGenesisMempoolNftUtxo := common.ConcatBytesOptimized([]string{
 				nftSellUtxoInfo.Address,
 				tokenIndex,
-				outputIndex,
 				strconv.FormatUint(nftSellUtxoInfo.Price, 10),
 				nftSellUtxoInfo.ContractAddress,
 				txHash,
@@ -688,9 +735,61 @@ func (m *NftMempoolManager) processNftOutputs(tx *wire.MsgTx, timestamp int64) (
 				valueStr,
 				strconv.FormatInt(timestamp, 10),
 			}, "@")
-			err = m.mempoolCodeHashGenesisNftIncomeStore.AddRecord(utxoID, codeHashGenesisKey, []byte(codeHashGenesisMempoolNftUtxo))
+			err = m.mempoolCodeHashGenesisSellNftIncomeStore.AddRecord(utxoID, codeHashGenesisKey, []byte(codeHashGenesisMempoolNftUtxo))
 			if err != nil {
-				log.Printf("[Mempool] Failed to store NFT mempool codeHash genesis UTXO index %s -> %s: %v", utxoID, codeHashGenesisKey, err)
+				log.Printf("[Mempool] Failed to store NFT mempool codeHash genesis sell UTXO index %s -> %s: %v", utxoID, codeHashGenesisKey, err)
+				continue
+			}
+
+		} else if contractTypeStr == "nft_sell_ft" {
+			isNftTx = true
+			if nftSellFtUtxoInfo == nil {
+				continue
+			}
+
+			tokenIndex := strconv.FormatUint(nftSellFtUtxoInfo.TokenIndex, 10)
+			valueStr := strconv.FormatInt(out.Value, 10)
+			ftCodeHash := nftSellFtUtxoInfo.FtCodeHash
+			ftTokenID := nftSellFtUtxoInfo.FtTokenID
+
+			// key: outpoint+address value: CodeHash@Genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@FtCodeHash@FtTokenID
+			addressKey := common.ConcatBytesOptimized([]string{nftSellFtUtxoInfo.Address}, "@")
+			addressMempoolNftUtxo := common.ConcatBytesOptimized([]string{
+				nftSellFtUtxoInfo.CodeHash,
+				nftSellFtUtxoInfo.Genesis,
+				tokenIndex,
+				strconv.FormatUint(nftSellFtUtxoInfo.Price, 10),
+				nftSellFtUtxoInfo.ContractAddress,
+				txHash,
+				outputIndex,
+				valueStr,
+				strconv.FormatInt(timestamp, 10),
+				ftCodeHash,
+				ftTokenID,
+			}, "@")
+			err = m.mempoolAddressSellFtNftIncomeStore.AddRecord(utxoID, addressKey, []byte(addressMempoolNftUtxo))
+			if err != nil {
+				log.Printf("[Mempool] Failed to store NFT mempool address sell-ft UTXO index %s -> %s: %v", utxoID, addressKey, err)
+				continue
+			}
+
+			// key: outpoint+codeHashGenesis value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@timestamp@FtCodeHash@FtTokenID
+			codeHashGenesisKey := common.ConcatBytesOptimized([]string{nftSellFtUtxoInfo.CodeHash, nftSellFtUtxoInfo.Genesis}, "@")
+			codeHashGenesisMempoolNftUtxo := common.ConcatBytesOptimized([]string{
+				nftSellFtUtxoInfo.Address,
+				tokenIndex,
+				strconv.FormatUint(nftSellFtUtxoInfo.Price, 10),
+				nftSellFtUtxoInfo.ContractAddress,
+				txHash,
+				outputIndex,
+				valueStr,
+				strconv.FormatInt(timestamp, 10),
+				ftCodeHash,
+				ftTokenID,
+			}, "@")
+			err = m.mempoolCodeHashGenesisSellFtNftIncomeStore.AddRecord(utxoID, codeHashGenesisKey, []byte(codeHashGenesisMempoolNftUtxo))
+			if err != nil {
+				log.Printf("[Mempool] Failed to store NFT mempool codeHash genesis sell-ft UTXO index %s -> %s: %v", utxoID, codeHashGenesisKey, err)
 				continue
 			}
 
@@ -752,7 +851,7 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 				utxoStr = utxoStr[1:]
 			}
 			parts := strings.Split(utxoStr, ",")
-			if len(parts) > int(in.PreviousOutPoint.Index) {
+			{
 				nftUtxoPart := ""
 				for _, part := range parts {
 					// value:NftAddress@CodeHash@Genesis@sensibleId@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@height@contractType
@@ -787,6 +886,7 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 			nftUtxoAddress,
 				nftUtxoCodeHash,
 				nftUtxoGenesis,
+				nftUtxoSensibleId,
 				nftUtxoTokenIndex,
 				nftUtxoValue,
 				nftUtxoTokenSupply,
@@ -803,9 +903,21 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 					nftUtxoIndex,
 					nftUtxoValue, _ = m.mempoolAddressSellNftIncomeStore.GetByNftSellUTXO(spentUtxoID)
 				if nftUtxoAddress == "" {
-					continue
+					nftUtxoAddress,
+						nftUtxoCodeHash,
+						nftUtxoGenesis, nftUtxoTokenIndex,
+						nftUtxoPrice,
+						nftUtxoContractAddress,
+						nftUtxoTxID,
+						nftUtxoIndex,
+						nftUtxoValue, _ = m.mempoolAddressSellFtNftIncomeStore.GetByNftSellUTXO(spentUtxoID)
+					if nftUtxoAddress == "" {
+						continue
+					}
+					nftUtxoContractType = "nft_sell_ft"
+				} else {
+					nftUtxoContractType = "nft_sell"
 				}
-				nftUtxoContractType = "nft_sell"
 			} else {
 				nftUtxoContractType = "nft"
 			}
@@ -813,7 +925,7 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 			continue
 		}
 
-		if nftUtxoContractType != "nft" && nftUtxoContractType != "nft_sell" {
+		if nftUtxoContractType != "nft" && nftUtxoContractType != "nft_sell" && nftUtxoContractType != "nft_sell_ft" {
 			continue
 		}
 
@@ -894,6 +1006,42 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 				txId,
 			}, "@")
 			err = m.mempoolCodeHashGenesisSellNftSpendStore.AddRecord(spentUtxoID, codeHashGenesisKey, []byte(codeHashGenesisMempoolNftUtxo))
+			if err != nil {
+				continue
+			}
+		} else if nftUtxoContractType == "nft_sell_ft" {
+			// Process nft sell-ft spend storage (same layout as sell)
+			recordKey := nftUtxoAddress
+			mempoolNftUtxo := common.ConcatBytesOptimized([]string{
+				nftUtxoCodeHash,
+				nftUtxoGenesis,
+				nftUtxoTokenIndex,
+				nftUtxoPrice,
+				nftUtxoContractAddress,
+				nftUtxoTxID,
+				nftUtxoIndex,
+				nftUtxoValue,
+				strconv.FormatInt(timestamp, 10),
+				txId,
+			}, "@")
+			err = m.mempoolAddressSellFtNftSpendStore.AddRecord(spentUtxoID, recordKey, []byte(mempoolNftUtxo))
+			if err != nil {
+				continue
+			}
+
+			codeHashGenesisKey := common.ConcatBytesOptimized([]string{nftUtxoCodeHash, nftUtxoGenesis}, "@")
+			codeHashGenesisMempoolNftUtxo := common.ConcatBytesOptimized([]string{
+				nftUtxoAddress,
+				nftUtxoTokenIndex,
+				nftUtxoPrice,
+				nftUtxoContractAddress,
+				nftUtxoTxID,
+				nftUtxoIndex,
+				nftUtxoValue,
+				strconv.FormatInt(timestamp, 10),
+				txId,
+			}, "@")
+			err = m.mempoolCodeHashGenesisSellFtNftSpendStore.AddRecord(spentUtxoID, codeHashGenesisKey, []byte(codeHashGenesisMempoolNftUtxo))
 			if err != nil {
 				continue
 			}
@@ -1009,8 +1157,9 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 			var outputs []string
 			for i, out := range tx.TxOut {
 				pkScriptStr := hex.EncodeToString(out.PkScript)
-				nftInfo, nftSellInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(pkScriptStr, m.chainCfg)
+				nftInfo, nftSellInfo, nftSellFtInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(pkScriptStr, m.chainCfg)
 				_ = nftSellInfo
+				_ = nftSellFtInfo
 				if err != nil || nftInfo == nil {
 					continue
 				}
@@ -1060,7 +1209,7 @@ func (m *NftMempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.NftUtxo, 
 
 	// Delete income
 	for _, utxo := range incomeUtxoList {
-		if utxo.ContractType == "nft" || utxo.ContractType == "nft_sell" {
+		if utxo.ContractType == "nft" || utxo.ContractType == "nft_sell" || utxo.ContractType == "nft_sell_ft" {
 			fmt.Printf("[ProcessNewBlockTxs]Delete income UTXO: %v\n", utxo)
 			err := m.mempoolAddressNftIncomeDB.DeleteRecord(utxo.UtxoId, utxo.Address)
 			if err != nil {
@@ -1094,6 +1243,17 @@ func (m *NftMempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.NftUtxo, 
 			err = m.mempoolCodeHashGenesisSellNftIncomeStore.DeleteRecord(utxo.UtxoId, codeHashGenesis)
 			if err != nil {
 				log.Printf("Failed to delete NFT mempool codeHash genesis sell income record %s: %v", utxo.UtxoId, err)
+			}
+
+			//sell-ft nft
+			err = m.mempoolAddressSellFtNftIncomeStore.DeleteRecord(utxo.UtxoId, utxo.Address)
+			if err != nil {
+				log.Printf("Failed to delete NFT mempool sell-ft income record %s: %v", utxo.UtxoId, err)
+			}
+
+			err = m.mempoolCodeHashGenesisSellFtNftIncomeStore.DeleteRecord(utxo.UtxoId, codeHashGenesis)
+			if err != nil {
+				log.Printf("Failed to delete NFT mempool codeHash genesis sell-ft income record %s: %v", utxo.UtxoId, err)
 			}
 
 			// Check and delete records in NFT info storage
@@ -1156,6 +1316,66 @@ func (m *NftMempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.NftUtxo, 
 		if err != nil {
 			log.Printf("Failed to delete NFT mempool codeHash genesis sell spend record %s: %v", outpoint, err)
 		}
+
+		//sell-ft nft
+		err = m.mempoolAddressSellFtNftSpendStore.DeleteNftSpendRecord(outpoint)
+		if err != nil {
+			log.Printf("Failed to delete NFT mempool sell-ft spend record %s: %v", outpoint, err)
+		}
+		err = m.mempoolCodeHashGenesisSellFtNftSpendStore.DeleteNftSpendRecord(outpoint)
+		if err != nil {
+			log.Printf("Failed to delete NFT mempool codeHash genesis sell-ft spend record %s: %v", outpoint, err)
+		}
+	}
+	return nil
+}
+
+
+// blockOutputToNftUtxo converts a block output into a mempool-cleaning NftUtxo.
+// Plain NFT outputs carry their fields in nftInfo; sell outputs (nft_sell /
+// nft_sell_ft) have no nftInfo — their fields come from the sell info, and the
+// address is the seller address so the mempool sell income rows keyed by it are
+// deleted by ProcessNewBlockTxs. Returns nil when the relevant info is missing.
+func blockOutputToNftUtxo(txid string, k int, address string, amount string, nftInfo *decoder.NFTUtxoInfo, nftSellInfo *decoder.NFTSellUtxoInfo, nftSellFtInfo *decoder.NFTSellFtUtxoInfo, contractType string) *common.NftUtxo {
+	base := common.NftUtxo{
+		ContractType: contractType,
+		Index:        strconv.Itoa(k),
+		UtxoId:       common.ConcatBytesOptimized([]string{txid, strconv.Itoa(k)}, ":"),
+		TxID:         txid,
+		Value:        amount,
+	}
+	switch contractType {
+	case "nft":
+		if nftInfo == nil {
+			return nil
+		}
+		base.Address = address
+		base.CodeHash = nftInfo.CodeHash
+		base.Genesis = nftInfo.Genesis
+		base.SensibleId = nftInfo.SensibleId
+		base.TokenIndex = strconv.FormatUint(nftInfo.TokenIndex, 10)
+		base.TokenSupply = strconv.FormatUint(nftInfo.TokenSupply, 10)
+		base.MetaTxId = nftInfo.MetaTxId
+		base.MetaOutputIndex = strconv.FormatUint(nftInfo.MetaOutputIndex, 10)
+		return &base
+	case "nft_sell":
+		if nftSellInfo == nil {
+			return nil
+		}
+		base.Address = nftSellInfo.Address
+		base.CodeHash = nftSellInfo.CodeHash
+		base.Genesis = nftSellInfo.Genesis
+		base.TokenIndex = strconv.FormatUint(nftSellInfo.TokenIndex, 10)
+		return &base
+	case "nft_sell_ft":
+		if nftSellFtInfo == nil {
+			return nil
+		}
+		base.Address = nftSellFtInfo.Address
+		base.CodeHash = nftSellFtInfo.CodeHash
+		base.Genesis = nftSellFtInfo.Genesis
+		base.TokenIndex = strconv.FormatUint(nftSellFtInfo.TokenIndex, 10)
+		return &base
 	}
 	return nil
 }
@@ -1202,33 +1422,12 @@ func (m *NftMempoolManager) CleanByHeight(height int, bcClient interface{}) erro
 			amount := strconv.FormatInt(int64(math.Round(out.Value*1e8)), 10)
 
 			// Parse NFT related information
-			var nftUtxo *common.NftUtxo
-			nftInfo, nftSellInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(out.ScriptPubKey.Hex, m.chainCfg)
-			_ = nftSellInfo
+			nftInfo, nftSellInfo, nftSellFtInfo, contractTypeStr, err := blockchain.ParseContractNftInfo(out.ScriptPubKey.Hex, m.chainCfg)
 			if err != nil {
 				continue
 			}
-			if contractTypeStr == "nft" || contractTypeStr == "nft_sell" {
-				nftUtxo = &common.NftUtxo{
-					ContractType:    contractTypeStr,
-					Index:           strconv.Itoa(k),
-					UtxoId:          common.ConcatBytesOptimized([]string{tx.Txid, strconv.Itoa(k)}, ":"),
-					TxID:            tx.Txid,
-					Address:         address,
-					Value:           amount,
-					CodeHash:        nftInfo.CodeHash,
-					Genesis:         nftInfo.Genesis,
-					SensibleId:      nftInfo.SensibleId,
-					TokenIndex:      strconv.FormatUint(nftInfo.TokenIndex, 10),
-					TokenSupply:     strconv.FormatUint(nftInfo.TokenSupply, 10),
-					MetaTxId:        nftInfo.MetaTxId,
-					MetaOutputIndex: strconv.FormatUint(nftInfo.MetaOutputIndex, 10),
-				}
-			} else {
-				continue
-			}
-
-			if nftInfo == nil {
+			nftUtxo := blockOutputToNftUtxo(tx.Txid, k, address, amount, nftInfo, nftSellInfo, nftSellFtInfo, contractTypeStr)
+			if nftUtxo == nil {
 				continue
 			}
 
@@ -1359,6 +1558,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 	sellSpendDbPath := m.basePath + "/mempool_address_nft_sell_spend"
 	codeHashGenesisSellNftIncomeDbPath := m.basePath + "/mempool_codehash_genesis_nft_sell_income"
 	codeHashGenesisSellNftSpendDbPath := m.basePath + "/mempool_codehash_genesis_nft_sell_spend"
+	sellFtIncomeDbPath := m.basePath + "/mempool_address_sell_ft_nft_income"
+	sellFtSpendDbPath := m.basePath + "/mempool_address_sell_ft_nft_spend"
+	codeHashGenesisSellFtNftIncomeDbPath := m.basePath + "/mempool_codehash_genesis_sell_ft_nft_income"
+	codeHashGenesisSellFtNftSpendDbPath := m.basePath + "/mempool_codehash_genesis_sell_ft_nft_spend"
 	infoDbPath := m.basePath + "/mempool_contract_nft_info"
 	summaryInfoDbPath := m.basePath + "/mempool_contract_nft_summary_info"
 	genesisDbPath := m.basePath + "/mempool_contract_nft_genesis"
@@ -1400,6 +1603,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 	closeDB(m.mempoolAddressSellNftSpendStore, "address sell NFT spend")
 	closeDB(m.mempoolCodeHashGenesisSellNftIncomeStore, "codeHash genesis sell NFT income")
 	closeDB(m.mempoolCodeHashGenesisSellNftSpendStore, "codeHash genesis sell NFT spend")
+	closeDB(m.mempoolAddressSellFtNftIncomeStore, "address sell-ft NFT income")
+	closeDB(m.mempoolAddressSellFtNftSpendStore, "address sell-ft NFT spend")
+	closeDB(m.mempoolCodeHashGenesisSellFtNftIncomeStore, "codeHash genesis sell-ft NFT income")
+	closeDB(m.mempoolCodeHashGenesisSellFtNftSpendStore, "codeHash genesis sell-ft NFT spend")
 	closeDB(m.mempoolContractNftInfoStore, "info")
 	closeDB(m.mempoolContractNftSummaryInfoStore, "summary info")
 	closeDB(m.mempoolContractNftGenesisStore, "genesis")
@@ -1443,6 +1650,18 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		return err
 	}
 	if err := deleteDB(codeHashGenesisSellNftSpendDbPath, "codeHash genesis sell NFT spend"); err != nil {
+		return err
+	}
+	if err := deleteDB(sellFtIncomeDbPath, "address sell-ft NFT income"); err != nil {
+		return err
+	}
+	if err := deleteDB(sellFtSpendDbPath, "address sell-ft NFT spend"); err != nil {
+		return err
+	}
+	if err := deleteDB(codeHashGenesisSellFtNftIncomeDbPath, "codeHash genesis sell-ft NFT income"); err != nil {
+		return err
+	}
+	if err := deleteDB(codeHashGenesisSellFtNftSpendDbPath, "codeHash genesis sell-ft NFT spend"); err != nil {
 		return err
 	}
 	if err := deleteDB(infoDbPath, "info"); err != nil {
@@ -1554,6 +1773,68 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		return err
 	}
 
+	mempoolAddressSellFtNftIncomeStore, err := storage.NewSimpleDB(sellFtIncomeDbPath)
+	if err != nil {
+		mempoolAddressNftIncomeDB.Close()
+		mempoolAddressNftSpendDB.Close()
+		mempoolCodeHashGenesisNftIncomeStore.Close()
+		mempoolCodeHashGenesisNftSpendStore.Close()
+		mempoolAddressSellNftIncomeStore.Close()
+		mempoolAddressSellNftSpendStore.Close()
+		mempoolCodeHashGenesisSellNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		log.Printf("Failed to recreate NFT mempool address sell-ft NFT income database: %v", err)
+		return err
+	}
+
+	mempoolAddressSellFtNftSpendStore, err := storage.NewSimpleDB(sellFtSpendDbPath)
+	if err != nil {
+		mempoolAddressNftIncomeDB.Close()
+		mempoolAddressNftSpendDB.Close()
+		mempoolCodeHashGenesisNftIncomeStore.Close()
+		mempoolCodeHashGenesisNftSpendStore.Close()
+		mempoolAddressSellNftIncomeStore.Close()
+		mempoolAddressSellNftSpendStore.Close()
+		mempoolCodeHashGenesisSellNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		log.Printf("Failed to recreate NFT mempool address sell-ft NFT spend database: %v", err)
+		return err
+	}
+
+	mempoolCodeHashGenesisSellFtNftIncomeStore, err := storage.NewSimpleDB(codeHashGenesisSellFtNftIncomeDbPath)
+	if err != nil {
+		mempoolAddressNftIncomeDB.Close()
+		mempoolAddressNftSpendDB.Close()
+		mempoolCodeHashGenesisNftIncomeStore.Close()
+		mempoolCodeHashGenesisNftSpendStore.Close()
+		mempoolAddressSellNftIncomeStore.Close()
+		mempoolAddressSellNftSpendStore.Close()
+		mempoolCodeHashGenesisSellNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		log.Printf("Failed to recreate NFT mempool codeHash genesis sell-ft NFT income database: %v", err)
+		return err
+	}
+
+	mempoolCodeHashGenesisSellFtNftSpendStore, err := storage.NewSimpleDB(codeHashGenesisSellFtNftSpendDbPath)
+	if err != nil {
+		mempoolAddressNftIncomeDB.Close()
+		mempoolAddressNftSpendDB.Close()
+		mempoolCodeHashGenesisNftIncomeStore.Close()
+		mempoolCodeHashGenesisNftSpendStore.Close()
+		mempoolAddressSellNftIncomeStore.Close()
+		mempoolAddressSellNftSpendStore.Close()
+		mempoolCodeHashGenesisSellNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		log.Printf("Failed to recreate NFT mempool codeHash genesis sell-ft NFT spend database: %v", err)
+		return err
+	}
+
 	mempoolContractNftInfoStore, err := storage.NewSimpleDB(infoDbPath)
 	if err != nil {
 		mempoolAddressNftIncomeDB.Close()
@@ -1564,6 +1845,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		log.Printf("Failed to recreate NFT mempool info database: %v", err)
 		return err
 	}
@@ -1578,6 +1863,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		log.Printf("Failed to recreate NFT mempool summary info database: %v", err)
 		return err
@@ -1593,6 +1882,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		log.Printf("Failed to recreate NFT mempool genesis database: %v", err)
@@ -1609,6 +1902,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1626,6 +1923,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1644,6 +1945,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1663,6 +1968,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1683,6 +1992,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1704,6 +2017,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1726,6 +2043,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 		mempoolAddressSellNftSpendStore.Close()
 		mempoolCodeHashGenesisSellNftIncomeStore.Close()
 		mempoolCodeHashGenesisSellNftSpendStore.Close()
+		mempoolAddressSellFtNftIncomeStore.Close()
+		mempoolAddressSellFtNftSpendStore.Close()
+		mempoolCodeHashGenesisSellFtNftIncomeStore.Close()
+		mempoolCodeHashGenesisSellFtNftSpendStore.Close()
 		mempoolContractNftInfoStore.Close()
 		mempoolContractNftSummaryInfoStore.Close()
 		mempoolContractNftGenesisStore.Close()
@@ -1748,6 +2069,10 @@ func (m *NftMempoolManager) CleanAllMempool() error {
 	m.mempoolAddressSellNftSpendStore = mempoolAddressSellNftSpendStore
 	m.mempoolCodeHashGenesisSellNftIncomeStore = mempoolCodeHashGenesisSellNftIncomeStore
 	m.mempoolCodeHashGenesisSellNftSpendStore = mempoolCodeHashGenesisSellNftSpendStore
+	m.mempoolAddressSellFtNftIncomeStore = mempoolAddressSellFtNftIncomeStore
+	m.mempoolAddressSellFtNftSpendStore = mempoolAddressSellFtNftSpendStore
+	m.mempoolCodeHashGenesisSellFtNftIncomeStore = mempoolCodeHashGenesisSellFtNftIncomeStore
+	m.mempoolCodeHashGenesisSellFtNftSpendStore = mempoolCodeHashGenesisSellFtNftSpendStore
 	m.mempoolContractNftInfoStore = mempoolContractNftInfoStore
 	m.mempoolContractNftSummaryInfoStore = mempoolContractNftSummaryInfoStore
 	m.mempoolContractNftGenesisStore = mempoolContractNftGenesisStore

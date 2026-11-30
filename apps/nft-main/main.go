@@ -34,6 +34,10 @@ type AppResources struct {
 	addressSellNftSpendStore          *storage.PebbleStore
 	codeHashGenesisSellNftIncomeStore *storage.PebbleStore
 	codeHashGenesisSellNftSpendStore  *storage.PebbleStore
+	addressSellFtNftIncomeStore         *storage.PebbleStore
+	addressSellFtNftSpendStore          *storage.PebbleStore
+	codeHashGenesisSellFtNftIncomeStore *storage.PebbleStore
+	codeHashGenesisSellFtNftSpendStore  *storage.PebbleStore
 
 	contractNftInfoStore              *storage.PebbleStore
 	contractNftSummaryInfoStore       *storage.PebbleStore
@@ -332,6 +336,26 @@ func main() {
 		log.Fatalf("Failed to initialize NFT codeHash genesis sell spend storage: %v", err)
 	}
 
+	resources.addressSellFtNftIncomeStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeAddressSellFtNFTIncome, cfg.ShardCount)
+	if err != nil {
+		log.Fatalf("Failed to initialize NFT address sell-ft income storage: %v", err)
+	}
+
+	resources.addressSellFtNftSpendStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeAddressSellFtNFTSpend, cfg.ShardCount)
+	if err != nil {
+		log.Fatalf("Failed to initialize NFT address sell-ft spend storage: %v", err)
+	}
+
+	resources.codeHashGenesisSellFtNftIncomeStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeCodeHashGenesisSellFtNFTIncome, cfg.ShardCount)
+	if err != nil {
+		log.Fatalf("Failed to initialize NFT codeHash genesis sell-ft income storage: %v", err)
+	}
+
+	resources.codeHashGenesisSellFtNftSpendStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeCodeHashGenesisSellFtNFTSpend, cfg.ShardCount)
+	if err != nil {
+		log.Fatalf("Failed to initialize NFT codeHash genesis sell-ft spend storage: %v", err)
+	}
+
 	resources.contractNftInfoStore, err = storage.NewPebbleStore(params, cfg.DataDir, storage.StoreTypeContractNFTInfo, cfg.ShardCount)
 	if err != nil {
 		log.Fatalf("Failed to initialize NFT info storage: %v", err)
@@ -470,6 +494,10 @@ func main() {
 	resources.backupMgr.RegisterStore("address_sell_nft_spend", resources.addressSellNftSpendStore)
 	resources.backupMgr.RegisterStore("codehash_genesis_sell_nft_income", resources.codeHashGenesisSellNftIncomeStore)
 	resources.backupMgr.RegisterStore("codehash_genesis_sell_nft_spend", resources.codeHashGenesisSellNftSpendStore)
+	resources.backupMgr.RegisterStore("address_sell_ft_nft_income", resources.addressSellFtNftIncomeStore)
+	resources.backupMgr.RegisterStore("address_sell_ft_nft_spend", resources.addressSellFtNftSpendStore)
+	resources.backupMgr.RegisterStore("codehash_genesis_sell_ft_nft_income", resources.codeHashGenesisSellFtNftIncomeStore)
+	resources.backupMgr.RegisterStore("codehash_genesis_sell_ft_nft_spend", resources.codeHashGenesisSellFtNftSpendStore)
 	resources.backupMgr.RegisterStore("contract_nft_info", resources.contractNftInfoStore)
 	resources.backupMgr.RegisterStore("contract_nft_summary_info", resources.contractNftSummaryInfoStore)
 	resources.backupMgr.RegisterStore("contract_nft_genesis", resources.contractNftGenesisStore)
@@ -499,6 +527,10 @@ func main() {
 		resources.addressSellNftSpendStore,
 		resources.codeHashGenesisSellNftIncomeStore,
 		resources.codeHashGenesisSellNftSpendStore,
+		resources.addressSellFtNftIncomeStore,
+		resources.addressSellFtNftSpendStore,
+		resources.codeHashGenesisSellFtNftIncomeStore,
+		resources.codeHashGenesisSellFtNftSpendStore,
 		resources.contractNftInfoStore,
 		resources.contractNftSummaryInfoStore,
 		resources.contractNftGenesisStore,

@@ -63,6 +63,10 @@ const (
 	DBDirAddressSellNFTSpend           = "address_sell_nft_spend"
 	DBDirCodeHashGenesisSellNFTIncome  = "codehash_genesis_sell_nft_income"
 	DBDirCodeHashGenesisSellNFTSpend   = "codehash_genesis_sell_nft_spend"
+	DBDirAddressSellFtNFTIncome        = "address_sell_ft_nft_income"
+	DBDirAddressSellFtNFTSpend         = "address_sell_ft_nft_spend"
+	DBDirCodeHashGenesisSellFtNFTIncome = "codehash_genesis_sell_ft_nft_income"
+	DBDirCodeHashGenesisSellFtNFTSpend  = "codehash_genesis_sell_ft_nft_spend"
 	DBDirContractNFTInfo               = "contract_nft_info"
 	DBDirContractNFTSummaryInfo        = "contract_nft_summary_info"
 	DBDirContractNFTGenesis            = "contract_nft_genesis"
@@ -267,6 +271,10 @@ const (
 	StoreTypeAddressSellNFTSpend
 	StoreTypeCodeHashGenesisSellNFTIncome
 	StoreTypeCodeHashGenesisSellNFTSpend
+	StoreTypeAddressSellFtNFTIncome
+	StoreTypeAddressSellFtNFTSpend
+	StoreTypeCodeHashGenesisSellFtNFTIncome
+	StoreTypeCodeHashGenesisSellFtNFTSpend
 	StoreTypeContractNFTInfo
 	StoreTypeContractNFTSummaryInfo
 	StoreTypeContractNFTGenesis
@@ -487,6 +495,14 @@ func NewPebbleStoreWithOptions(params config.IndexerParams, dataDir string, stor
 			dbPath = filepath.Join(dataDir, DBDirCodeHashGenesisSellNFTIncome, fmt.Sprintf("shard_%d", i))
 		case StoreTypeCodeHashGenesisSellNFTSpend:
 			dbPath = filepath.Join(dataDir, DBDirCodeHashGenesisSellNFTSpend, fmt.Sprintf("shard_%d", i))
+		case StoreTypeAddressSellFtNFTIncome:
+			dbPath = filepath.Join(dataDir, DBDirAddressSellFtNFTIncome, fmt.Sprintf("shard_%d", i))
+		case StoreTypeAddressSellFtNFTSpend:
+			dbPath = filepath.Join(dataDir, DBDirAddressSellFtNFTSpend, fmt.Sprintf("shard_%d", i))
+		case StoreTypeCodeHashGenesisSellFtNFTIncome:
+			dbPath = filepath.Join(dataDir, DBDirCodeHashGenesisSellFtNFTIncome, fmt.Sprintf("shard_%d", i))
+		case StoreTypeCodeHashGenesisSellFtNFTSpend:
+			dbPath = filepath.Join(dataDir, DBDirCodeHashGenesisSellFtNFTSpend, fmt.Sprintf("shard_%d", i))
 		case StoreTypeContractNFTInfo:
 			dbPath = filepath.Join(dataDir, DBDirContractNFTInfo, fmt.Sprintf("shard_%d", i))
 		case StoreTypeContractNFTSummaryInfo:
@@ -2630,7 +2646,7 @@ func (s *PebbleStore) QueryFtUTXOAddresses(outpoints *[]string, concurrency int,
 }
 
 // QueryNftUTXOAddresses queries NFT UTXO addresses for given outpoints
-func (s *PebbleStore) QueryNftUTXOAddresses(outpoints *[]string, concurrency int, txPointUsedMap map[string]string) (map[string][]string, map[string][]string, map[string][]string, map[string][]string, error) {
+func (s *PebbleStore) QueryNftUTXOAddresses(outpoints *[]string, concurrency int, txPointUsedMap map[string]string) (map[string][]string, map[string][]string, map[string][]string, map[string][]string, map[string][]string, map[string][]string, error) {
 	if concurrency <= 0 {
 		concurrency = runtime.NumCPU()
 	}
@@ -2727,17 +2743,19 @@ func (s *PebbleStore) QueryNftUTXOAddresses(outpoints *[]string, concurrency int
 	finalNftResults := make(map[string][]string)
 	finalCodeHashGenesisNftIncomeResults := make(map[string][]string)
 	finalNftSellResults := make(map[string][]string)
+	finalNftSellFtResults := make(map[string][]string)
+	finalCodeHashGenesisSellFtNftIncomeResults := make(map[string][]string)
 	finalCodeHashGenesisSellNftIncomeResults := make(map[string][]string)
 	for k, v := range results {
 		//key: txid:output_index
 		kStrs := strings.Split(k, ":")
 		if len(kStrs) != 2 {
-			return nil, nil, nil, nil, fmt.Errorf("invalid kStrs: %s", kStrs)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("invalid kStrs: %s", kStrs)
 		}
 		//NftAddress@CodeHash@Genesis@sensibleId@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@height@contractType
 		vStrs := strings.Split(v, "@")
 		if len(vStrs) != 12 {
-			return nil, nil, nil, nil, fmt.Errorf("invalid vStrs: %s", vStrs)
+			return nil, nil, nil, nil, nil, nil, fmt.Errorf("invalid vStrs: %s", vStrs)
 		}
 		usedTxId := ""
 		if usedValue, ok := txPointUsedMap[kStrs[0]+":"+kStrs[1]]; ok {
@@ -2770,13 +2788,25 @@ func (s *PebbleStore) QueryNftUTXOAddresses(outpoints *[]string, concurrency int
 			finalCodeHashGenesisSellNftIncomeKey := vStrs[1] + "@" + vStrs[2]
 			finalCodeHashGenesisSellNftIncomeValue := kStrs[0] + "@" + kStrs[1] + "@" + vStrs[0] + "@" + vStrs[4] + "@" + vStrs[6] + "@" + vStrs[10] + "@" + usedTxId
 			finalCodeHashGenesisSellNftIncomeResults[finalCodeHashGenesisSellNftIncomeKey] = append(finalCodeHashGenesisSellNftIncomeResults[finalCodeHashGenesisSellNftIncomeKey], finalCodeHashGenesisSellNftIncomeValue)
+		} else if vStrs[11] == "nft_sell_ft" {
+			// key: NftAddress
+			// value: txid@index@codeHash@genesis@tokenIndex@value@height@usedTxId,...
+			finalResultKey := vStrs[0]
+			finalResultValue := kStrs[0] + "@" + kStrs[1] + "@" + vStrs[1] + "@" + vStrs[2] + "@" + vStrs[4] + "@" + vStrs[6] + "@" + vStrs[10] + "@" + usedTxId
+			finalNftSellFtResults[finalResultKey] = append(finalNftSellFtResults[finalResultKey], finalResultValue)
+
+			// key: codeHash@genesis
+			// value: txid@index@NftAddress@tokenIndex@value@height@usedTxId,...
+			finalCodeHashGenesisSellFtNftIncomeKey := vStrs[1] + "@" + vStrs[2]
+			finalCodeHashGenesisSellFtNftIncomeValue := kStrs[0] + "@" + kStrs[1] + "@" + vStrs[0] + "@" + vStrs[4] + "@" + vStrs[6] + "@" + vStrs[10] + "@" + usedTxId
+			finalCodeHashGenesisSellFtNftIncomeResults[finalCodeHashGenesisSellFtNftIncomeKey] = append(finalCodeHashGenesisSellFtNftIncomeResults[finalCodeHashGenesisSellFtNftIncomeKey], finalCodeHashGenesisSellFtNftIncomeValue)
 		}
 	}
 
 	// Optimize memory usage
 	results = nil // Allow early garbage collection
 
-	return finalNftResults, finalCodeHashGenesisNftIncomeResults, finalNftSellResults, finalCodeHashGenesisSellNftIncomeResults, finalErr
+	return finalNftResults, finalCodeHashGenesisNftIncomeResults, finalNftSellResults, finalCodeHashGenesisSellNftIncomeResults, finalNftSellFtResults, finalCodeHashGenesisSellFtNftIncomeResults, finalErr
 }
 
 // NftAddress@CodeHash@Genesis@sensibleId@TokenIndex@Index@Value@height@contractType

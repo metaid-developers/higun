@@ -33,6 +33,11 @@ type ContractNftIndexer struct {
 	codeHashGenesisSellNftIncomeStore *storage.PebbleStore // Store codeHash@genesis, value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@height,...
 	codeHashGenesisSellNftSpendStore  *storage.PebbleStore // Store codeHash@genesis, value: txid@index@NftAddress@tokenIndex@value@height@usedTxId,...
 
+	addressSellFtNftIncomeStore         *storage.PebbleStore // Store NftAddress, value: codeHash@genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@height@FtCodeHash@FtTokenID,...
+	addressSellFtNftSpendStore          *storage.PebbleStore // Store NftAddress, value: txid@index@codeHash@genesis@tokenIndex@value@height@usedTxId,...
+	codeHashGenesisSellFtNftIncomeStore *storage.PebbleStore // Store codeHash@genesis, value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@height@FtCodeHash@FtTokenID,...
+	codeHashGenesisSellFtNftSpendStore  *storage.PebbleStore // Store codeHash@genesis, value: txid@index@NftAddress@tokenIndex@value@height@usedTxId,...
+
 	contractNftInfoStore          *storage.PebbleStore // Store contract info key:codeHash@genesis@TokenIndex, value: sensibleId@tokenSupply@MetaTxId@MetaOutputIndex
 	contractNftSummaryInfoStore   *storage.PebbleStore // Store contract info key:codeHash@genesis, value: sensibleId@tokenSupply@MetaTxId@MetaOutputIndex
 	contractNftGenesisStore       *storage.PebbleStore // Store contract genesis info key:outpoint, value: sensibleId@tokenSupply@codeHash@genesis@MetaTxId@MetaOutputIndex
@@ -76,6 +81,10 @@ func NewContractNftIndexer(params config.IndexerParams,
 	addressSellNftSpendStore,
 	codeHashGenesisSellNftIncomeStore,
 	codeHashGenesisSellNftSpendStore,
+	addressSellFtNftIncomeStore,
+	addressSellFtNftSpendStore,
+	codeHashGenesisSellFtNftIncomeStore,
+	codeHashGenesisSellFtNftSpendStore,
 	contractNftInfoStore,
 	contractNftSummaryInfoStore,
 	contractNftGenesisStore,
@@ -118,6 +127,10 @@ func NewContractNftIndexer(params config.IndexerParams,
 		addressSellNftSpendStore:           addressSellNftSpendStore,
 		codeHashGenesisSellNftIncomeStore:  codeHashGenesisSellNftIncomeStore,
 		codeHashGenesisSellNftSpendStore:   codeHashGenesisSellNftSpendStore,
+		addressSellFtNftIncomeStore:        addressSellFtNftIncomeStore,
+		addressSellFtNftSpendStore:         addressSellFtNftSpendStore,
+		codeHashGenesisSellFtNftIncomeStore: codeHashGenesisSellFtNftIncomeStore,
+		codeHashGenesisSellFtNftSpendStore:  codeHashGenesisSellFtNftSpendStore,
 		metaStore:                          metaStore,
 	}
 }
@@ -229,12 +242,15 @@ func (i *ContractNftIndexer) indexContractNftOutputs(block *ContractNftBlock) er
 		uncheckNftOutpointMap := make(map[string]string, batchSize)
 		addressSellNftIncomeMap := make(map[string][]string, batchSize)
 		codeHashGenesisSellNftIncomeMap := make(map[string][]string, batchSize)
+		addressSellFtNftIncomeMap := make(map[string][]string, batchSize)
+		codeHashGenesisSellFtNftIncomeMap := make(map[string][]string, batchSize)
 		addressTxTimeMap := make(map[string][]string, batchSize)
 		genesisTxTimeMap := make(map[string][]string, batchSize)
 		contractNftOwnersIncomeMap := make(map[string][]string, batchSize)
 
 		hasNft := false
 		hasNftSell := false
+		hasNftSellFt := false
 		for i := start; i < end; i++ {
 			tx := block.Transactions[i]
 			for _, out := range tx.Outputs {
@@ -452,6 +468,45 @@ func (i *ContractNftIndexer) indexContractNftOutputs(block *ContractNftBlock) er
 							out.Value,
 							strconv.FormatInt(out.Height, 10),
 						}, "@"))
+				} else if out.ContractType == "nft_sell_ft" {
+					hasNftSellFt = true
+					contractAddress := out.ContractAddress
+					nftAddress := out.NftAddress
+					// NftAddress, value: codeHash@genesis@TokenIndex@Price@ContractAddress@TxID@Index@Value@height@FtCodeHash@FtTokenID,...
+					addressSellFtNftIncomeMap[nftAddress] = append(addressSellFtNftIncomeMap[nftAddress],
+						common.ConcatBytesOptimized(
+							[]string{
+								out.CodeHash,
+								out.Genesis,
+								strconv.FormatUint(out.TokenIndex, 10),
+								strconv.FormatUint(out.Price, 10),
+								contractAddress,
+								tx.ID,
+								strconv.Itoa(int(out.Index)),
+								out.Value,
+								strconv.FormatInt(out.Height, 10),
+								out.FtCodeHash,
+								out.FtTokenID,
+							}, "@"))
+
+					// codeHash@genesis, value: NftAddress@TokenIndex@Price@ContractAddress@TxID@Index@Value@height@FtCodeHash@FtTokenID,...
+					codeHashGenesisSellFtNftIncomeKey := common.ConcatBytesOptimized([]string{out.CodeHash, out.Genesis}, "@")
+					if _, exists := codeHashGenesisSellFtNftIncomeMap[codeHashGenesisSellFtNftIncomeKey]; !exists {
+						codeHashGenesisSellFtNftIncomeMap[codeHashGenesisSellFtNftIncomeKey] = make([]string, 0, 4)
+					}
+					codeHashGenesisSellFtNftIncomeMap[codeHashGenesisSellFtNftIncomeKey] = append(codeHashGenesisSellFtNftIncomeMap[codeHashGenesisSellFtNftIncomeKey],
+						common.ConcatBytesOptimized([]string{
+							nftAddress,
+							strconv.FormatUint(out.TokenIndex, 10),
+							strconv.FormatUint(out.Price, 10),
+							contractAddress,
+							tx.ID,
+							strconv.Itoa(int(out.Index)),
+							out.Value,
+							strconv.FormatInt(out.Height, 10),
+							out.FtCodeHash,
+							out.FtTokenID,
+						}, "@"))
 				} else {
 					continue
 				}
@@ -514,6 +569,15 @@ func (i *ContractNftIndexer) indexContractNftOutputs(block *ContractNftBlock) er
 			}
 		}
 
+		if hasNftSellFt {
+			if err := i.addressSellFtNftIncomeStore.BulkMergeMapConcurrent(&addressSellFtNftIncomeMap, workers); err != nil {
+				return err
+			}
+			if err := i.codeHashGenesisSellFtNftIncomeStore.BulkMergeMapConcurrent(&codeHashGenesisSellFtNftIncomeMap, workers); err != nil {
+				return err
+			}
+		}
+
 		// Clean up memory
 		for k := range contractNftUtxoMap {
 			delete(contractNftUtxoMap, k)
@@ -548,6 +612,12 @@ func (i *ContractNftIndexer) indexContractNftOutputs(block *ContractNftBlock) er
 		for k := range codeHashGenesisSellNftIncomeMap {
 			delete(codeHashGenesisSellNftIncomeMap, k)
 		}
+		for k := range addressSellFtNftIncomeMap {
+			delete(addressSellFtNftIncomeMap, k)
+		}
+		for k := range codeHashGenesisSellFtNftIncomeMap {
+			delete(codeHashGenesisSellFtNftIncomeMap, k)
+		}
 		for k := range uncheckNftOutpointMap {
 			delete(uncheckNftOutpointMap, k)
 		}
@@ -565,6 +635,8 @@ func (i *ContractNftIndexer) indexContractNftOutputs(block *ContractNftBlock) er
 		genesisUtxoMap = nil
 		addressSellNftIncomeMap = nil
 		codeHashGenesisSellNftIncomeMap = nil
+		addressSellFtNftIncomeMap = nil
+		codeHashGenesisSellFtNftIncomeMap = nil
 		uncheckNftOutpointMap = nil
 		contractNftOwnersIncomeMap = nil
 
@@ -606,7 +678,7 @@ func (i *ContractNftIndexer) processContractNftInputs(block *ContractNftBlock) e
 		}
 
 		batchPoints := allTxPoints[start:end]
-		addressNftResult, codeHashGenesisNftSpendResult, addressSellNftSpendResult, codeHashGenesisSellNftSpendResult, err := i.contractNftUtxoStore.QueryNftUTXOAddresses(&batchPoints, workers, txPointUsedMap)
+		addressNftResult, codeHashGenesisNftSpendResult, addressSellNftSpendResult, codeHashGenesisSellNftSpendResult, addressSellFtNftSpendResult, codeHashGenesisSellFtNftSpendResult, err := i.contractNftUtxoStore.QueryNftUTXOAddresses(&batchPoints, workers, txPointUsedMap)
 		if err != nil {
 			return err
 		}
@@ -688,6 +760,16 @@ func (i *ContractNftIndexer) processContractNftInputs(block *ContractNftBlock) e
 
 		//Process codeHashGenesisSellNftSpendStore
 		if err := i.codeHashGenesisSellNftSpendStore.BulkMergeMapConcurrent(&codeHashGenesisSellNftSpendResult, workers); err != nil {
+			return err
+		}
+
+		//Process sellFtNftSpendStore
+		if err := i.addressSellFtNftSpendStore.BulkMergeMapConcurrent(&addressSellFtNftSpendResult, workers); err != nil {
+			return err
+		}
+
+		//Process codeHashGenesisSellFtNftSpendStore
+		if err := i.codeHashGenesisSellFtNftSpendStore.BulkMergeMapConcurrent(&codeHashGenesisSellFtNftSpendResult, workers); err != nil {
 			return err
 		}
 
@@ -901,6 +983,10 @@ type ContractNftOutput struct {
 	// NFT Sell Info
 	ContractAddress string
 	Price           uint64
+
+	// NFT Sell FT Info (proto 102); empty for nft/nft_sell
+	FtCodeHash string
+	FtTokenID  string
 }
 
 type ContractNftInput struct {
