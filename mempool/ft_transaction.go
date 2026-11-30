@@ -521,7 +521,7 @@ func (m *FtMempoolManager) processFtInputs(tx *wire.MsgTx, timestamp int64) erro
 				utxoStr = utxoStr[1:]
 			}
 			parts := strings.Split(utxoStr, ",")
-			if len(parts) > int(in.PreviousOutPoint.Index) {
+			{
 
 				ftUtxoPart := ""
 				for _, part := range parts {
