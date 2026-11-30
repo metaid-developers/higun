@@ -260,6 +260,9 @@ func (i *ContractNftIndexer) GetNftUTXOsByAddress(address, codeHash, genesis str
 		}
 
 		key := utxo.TxID + ":" + utxo.Index
+		if _, exists := spendMap[key]; exists {
+			continue
+		}
 		if _, exists := uniqueUtxoMap[key]; exists {
 			continue
 		}
@@ -610,6 +613,9 @@ func (i *ContractNftIndexer) GetNftUTXOsByCodeHashGenesis(codeHash, genesis stri
 	// Process income UTXOs in mempool
 	for _, utxo := range mempoolIncomeList {
 		key := utxo.TxID + ":" + utxo.Index
+		if _, exists := spendMap[key]; exists {
+			continue
+		}
 		if _, exists := uniqueUtxoMap[key]; exists {
 			continue
 		}
@@ -821,6 +827,9 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByAddress(address, codeHash, genesis
 		}
 
 		key := utxo.TxID + ":" + utxo.Index
+		if _, exists := spendMap[key]; exists {
+			continue
+		}
 		if _, exists := uniqueUtxoMap[key]; exists {
 			continue
 		}
@@ -1015,6 +1024,9 @@ func (i *ContractNftIndexer) GetNftSellUTXOsByCodeHashGenesis(codeHash, genesis 
 	// Process income UTXOs in mempool
 	for _, utxo := range mempoolIncomeList {
 		key := utxo.TxID + ":" + utxo.Index
+		if _, exists := spendMap[key]; exists {
+			continue
+		}
 		if _, exists := uniqueUtxoMap[key]; exists {
 			continue
 		}

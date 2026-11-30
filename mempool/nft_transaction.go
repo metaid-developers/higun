@@ -851,7 +851,7 @@ func (m *NftMempoolManager) processNftInputs(tx *wire.MsgTx, timestamp int64) er
 				utxoStr = utxoStr[1:]
 			}
 			parts := strings.Split(utxoStr, ",")
-			if len(parts) > int(in.PreviousOutPoint.Index) {
+			{
 				nftUtxoPart := ""
 				for _, part := range parts {
 					// value:NftAddress@CodeHash@Genesis@sensibleId@TokenIndex@Index@Value@TokenSupply@MetaTxId@MetaOutputIndex@height@contractType
