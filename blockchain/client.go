@@ -614,6 +614,35 @@ func blockTimeStringForIndexing(block *indexer.Block) string {
 }
 
 func (c *Client) SendRawTransaction(rawTx string) (string, error) {
+	return c.sendRawTransaction(rawTx, true)
+}
+
+// SendRawTransactionSkipVersionGuard broadcasts a raw transaction without
+// repeating the MVC broadcast version check when the caller has already run it.
+func (c *Client) SendRawTransactionSkipVersionGuard(rawTx string) (string, error) {
+	return c.sendRawTransaction(rawTx, false)
+}
+
+func (c *Client) mvcBroadcastVersionGuard() (config.MVCBroadcastVersionGuardConfig, bool) {
+	if c != nil && c.cfg != nil && c.cfg.Chain != "" {
+		if c.cfg.Chain != config.ChainMVC {
+			return config.MVCBroadcastVersionGuardConfig{}, false
+		}
+		if strings.TrimSpace(c.cfg.MVCBroadcastVersionGuard.Mode) != "" {
+			return c.cfg.MVCBroadcastVersionGuard, true
+		}
+		if config.GlobalConfig != nil && config.GlobalConfig.Chain == config.ChainMVC {
+			return config.GlobalConfig.MVCBroadcastVersionGuard, true
+		}
+		return c.cfg.MVCBroadcastVersionGuard, true
+	}
+	if config.GlobalConfig != nil && config.GlobalConfig.Chain == config.ChainMVC {
+		return config.GlobalConfig.MVCBroadcastVersionGuard, true
+	}
+	return config.MVCBroadcastVersionGuardConfig{}, false
+}
+
+func (c *Client) sendRawTransaction(rawTx string, checkVersionGuard bool) (string, error) {
 	rawTx = strings.TrimSpace(rawTx)
 	if rawTx == "" {
 		return "", fmt.Errorf("raw transaction is required")
@@ -630,6 +659,14 @@ func (c *Client) SendRawTransaction(rawTx string) (string, error) {
 	msgTx, err := DeserializeTransaction(txBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to deserialize raw transaction: %w", err)
+	}
+
+	if checkVersionGuard {
+		if guardCfg, isMVC := c.mvcBroadcastVersionGuard(); isMVC {
+			if err := CheckMVCBroadcastVersionTx("SendRawTransaction", msgTx, guardCfg); err != nil {
+				return "", err
+			}
+		}
 	}
 
 	txHash, err := c.rpcClient.SendRawTransaction(msgTx, true)

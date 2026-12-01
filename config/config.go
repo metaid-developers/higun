@@ -18,6 +18,39 @@ const (
 	ChainDOGE = "doge"
 )
 
+const (
+	MVCBroadcastVersionGuardModeOff           = "off"
+	MVCBroadcastVersionGuardModeWarn          = "warn"
+	MVCBroadcastVersionGuardModeEnforce       = "enforce"
+	DefaultMVCBroadcastMinVersion       int32 = 10
+)
+
+type MVCBroadcastVersionGuardConfig struct {
+	Mode       string `yaml:"mode"`        // "off" (默认) | "warn" | "enforce"
+	MinVersion int32  `yaml:"min_version"` // 默认 10（<=0 时按 10 处理）
+}
+
+// EffectiveMode returns the normalized guard mode ("off", "warn", or "enforce").
+func (c MVCBroadcastVersionGuardConfig) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
+	case MVCBroadcastVersionGuardModeWarn:
+		return MVCBroadcastVersionGuardModeWarn
+	case MVCBroadcastVersionGuardModeEnforce:
+		return MVCBroadcastVersionGuardModeEnforce
+	default:
+		return MVCBroadcastVersionGuardModeOff
+	}
+}
+
+// EffectiveMinVersion returns the configured minimum MVC transaction version,
+// defaulting to DefaultMVCBroadcastMinVersion when unset or non-positive.
+func (c MVCBroadcastVersionGuardConfig) EffectiveMinVersion() int32 {
+	if c.MinVersion <= 0 {
+		return DefaultMVCBroadcastMinVersion
+	}
+	return c.MinVersion
+}
+
 type RPCConfig struct {
 	Chain    string `yaml:"chain"`
 	Host     string `yaml:"host"`
@@ -27,9 +60,10 @@ type RPCConfig struct {
 }
 
 type WalletGatewayConfig struct {
-	Enabled        bool                                `yaml:"enabled"`
-	TimeoutSeconds int                                 `yaml:"timeout_seconds"`
-	Chains         map[string]WalletGatewayChainConfig `yaml:"chains"`
+	Enabled                  bool                                `yaml:"enabled"`
+	TimeoutSeconds           int                                 `yaml:"timeout_seconds"`
+	MVCBroadcastVersionGuard MVCBroadcastVersionGuardConfig      `yaml:"mvc_broadcast_version_guard"`
+	Chains                   map[string]WalletGatewayChainConfig `yaml:"chains"`
 }
 
 type WalletGatewayChainConfig struct {
@@ -140,6 +174,8 @@ type Config struct {
 	// MVC Orderbook V2 合约族白名单索引（支持多组 codehash + tail_len）
 	OrderbookIndexEnabled bool                      `yaml:"orderbook_index_enabled"`
 	OrderbookContracts    []OrderbookContractConfig `yaml:"orderbook_contracts"`
+	// MVC 广播交易最低版本策略（仅 chain=mvc 生效；mode 默认 "off"）
+	MVCBroadcastVersionGuard MVCBroadcastVersionGuardConfig `yaml:"mvc_broadcast_version_guard"`
 	RPC                               RPCConfig           `yaml:"rpc"`
 	Wallet                            WalletGatewayConfig `yaml:"wallet"`
 	Diagnostics                       DiagnosticsConfig   `yaml:"diagnostics"`
@@ -442,6 +478,9 @@ func defaultWalletChainConfig(chain string) WalletGatewayChainConfig {
 func ensureWalletChainConfig(cfg *Config) {
 	if cfg.Wallet.TimeoutSeconds <= 0 {
 		cfg.Wallet.TimeoutSeconds = 10
+	}
+	if strings.TrimSpace(cfg.Wallet.MVCBroadcastVersionGuard.Mode) == "" && strings.TrimSpace(cfg.MVCBroadcastVersionGuard.Mode) != "" {
+		cfg.Wallet.MVCBroadcastVersionGuard = cfg.MVCBroadcastVersionGuard
 	}
 	if cfg.Wallet.Chains == nil {
 		cfg.Wallet.Chains = make(map[string]WalletGatewayChainConfig)

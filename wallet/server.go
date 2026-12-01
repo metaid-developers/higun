@@ -8,12 +8,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/metaid/utxo_indexer/blockchain"
+	"github.com/metaid/utxo_indexer/config"
 )
 
 type Config struct {
-	Enabled bool
-	Timeout time.Duration
-	Chains  map[Chain]ChainConfig
+	Enabled                  bool
+	Timeout                  time.Duration
+	MVCBroadcastVersionGuard config.MVCBroadcastVersionGuardConfig
+	Chains                   map[Chain]ChainConfig
 }
 
 type ChainConfig struct {
@@ -33,8 +36,9 @@ type WalletService interface {
 }
 
 type GatewayService struct {
-	clients     map[Chain]*CoreClient
-	chainConfig map[Chain]ChainConfig
+	clients                  map[Chain]*CoreClient
+	chainConfig              map[Chain]ChainConfig
+	mvcBroadcastVersionGuard config.MVCBroadcastVersionGuardConfig
 }
 
 type Gateway struct {
@@ -70,7 +74,11 @@ func NewGatewayService(cfg Config) (*GatewayService, error) {
 	if cfg.Enabled && len(clients) == 0 {
 		return nil, fmt.Errorf("wallet gateway enabled but no enabled chains are configured")
 	}
-	return &GatewayService{clients: clients, chainConfig: chainConfig}, nil
+	return &GatewayService{
+		clients:                  clients,
+		chainConfig:              chainConfig,
+		mvcBroadcastVersionGuard: cfg.MVCBroadcastVersionGuard,
+	}, nil
 }
 
 func normalizeChainConfig(chain Chain, cfg ChainConfig) ChainConfig {
@@ -143,6 +151,11 @@ func (s *GatewayService) BroadcastTransaction(ctx context.Context, chain Chain, 
 		return BroadcastResult{}, NewHTTPWalletError(http.StatusServiceUnavailable, CodeCoreUnavailable, "chain core is not configured")
 	}
 	chainCfg := s.chainConfig[chain]
+	if chain == ChainMVC {
+		if err := blockchain.CheckMVCBroadcastVersion("/wallet/v1/mvc/tx/broadcast", rawTx, s.mvcBroadcastVersionGuard); err != nil {
+			return BroadcastResult{}, newPublicHTTPWalletError(http.StatusBadRequest, CodeBroadcastRejected, err.Error())
+		}
+	}
 	return client.BroadcastTransaction(ctx, chain, rawTx, chainCfg.BroadcastPath)
 }
 

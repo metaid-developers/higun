@@ -136,7 +136,11 @@ func (s *Server) broadcastMvcTx(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"txid": "", "message": "blockchain client not configured"})
 			return
 		}
-		broadcast = s.bcClient.SendRawTransaction
+		broadcast = s.bcClient.SendRawTransactionSkipVersionGuard
+	}
+	if err := blockchain.CheckMVCBroadcastVersion("/mvc/broadcast", req.Hex, config.GlobalConfig.MVCBroadcastVersionGuard); err != nil {
+		c.JSON(http.StatusOK, gin.H{"txid": "", "message": err.Error()})
+		return
 	}
 	txid, err := broadcast(req.Hex)
 	if err != nil {
