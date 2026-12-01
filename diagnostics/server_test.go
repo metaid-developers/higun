@@ -312,3 +312,61 @@ func globProfileFiles(t *testing.T, profileDir, pattern string) []string {
 	}
 	return matches
 }
+
+func TestStartServerExposesQueryStatsEndpointAndExpvar(t *testing.T) {
+	RegisterQueryStatsProvider(func() any {
+		return map[string]any{
+			"address_query": map[string]any{
+				"heavy_in_flight":      1,
+				"coalesced_hits_total": 42,
+			},
+		}
+	})
+	defer RegisterQueryStatsProvider(nil)
+
+	addr := reserveLoopbackAddress(t)
+	stop, err := StartServer(config.DiagnosticsConfig{
+		Enabled:       true,
+		Bind:          addr,
+		ExpvarEnabled: true,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer stop()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/debug/query-stats")
+	if err != nil {
+		t.Fatalf("GET /debug/query-stats: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/query-stats status=%d", resp.StatusCode)
+	}
+	var payload struct {
+		AddressQuery struct {
+			HeavyInFlight      int `json:"heavy_in_flight"`
+			CoalescedHitsTotal int `json:"coalesced_hits_total"`
+		} `json:"address_query"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /debug/query-stats: %v", err)
+	}
+	if payload.AddressQuery.HeavyInFlight != 1 || payload.AddressQuery.CoalescedHitsTotal != 42 {
+		t.Fatalf("unexpected /debug/query-stats payload: %+v", payload)
+	}
+
+	varsResp, err := client.Get("http://" + addr + "/debug/vars")
+	if err != nil {
+		t.Fatalf("GET /debug/vars: %v", err)
+	}
+	defer varsResp.Body.Close()
+	var varsPayload map[string]json.RawMessage
+	if err := json.NewDecoder(varsResp.Body).Decode(&varsPayload); err != nil {
+		t.Fatalf("decode /debug/vars: %v", err)
+	}
+	if _, ok := varsPayload["higun_query_stats"]; !ok {
+		t.Fatalf("expected higun_query_stats in /debug/vars")
+	}
+}

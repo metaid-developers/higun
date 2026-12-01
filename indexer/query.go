@@ -890,8 +890,26 @@ func (i *UTXOIndexer) GetSpendUTXOsWithMeta(ctx context.Context, address string)
 	if err = ctx.Err(); err != nil {
 		return nil, meta, err
 	}
-	addrKey := []byte(address)
 	guard := i.getAddressQueryGuard()
+	val, meta, err := guard.Do(ctx, "spend:"+address, address, func(v any) int64 {
+		list, _ := v.([]string)
+		// Account for both slice headers and average spend segment payload.
+		return int64(len(list))*160 + 256
+	}, func(execCtx context.Context) (any, AddressQueryMeta, error) {
+		return i.computeSpendUTXOs(execCtx, address, guard)
+	})
+	if err != nil {
+		return nil, meta, err
+	}
+	list, _ := val.([]string)
+	if meta.CacheHit || meta.Coalesced {
+		list = append([]string(nil), list...)
+	}
+	return list, meta, nil
+}
+
+func (i *UTXOIndexer) computeSpendUTXOs(ctx context.Context, address string, guard *AddressQueryGuard) (utxos []string, meta AddressQueryMeta, err error) {
+	addrKey := []byte(address)
 	threshold := guard.HeavyThresholdBytes()
 	var spendData []byte
 	var probedLight bool

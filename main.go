@@ -140,6 +140,12 @@ func main() {
 	}
 
 	idx.ConfigureAddressQueryGuard(cfg.AddressQuery)
+	diagnostics.RegisterQueryStatsProvider(func() any {
+		return map[string]any{
+			"address_query":   idx.AddressQueryStats(),
+			"utxo_validation": idx.UTXOValidationStats(),
+		}
+	})
 
 	// Set mempool manager so indexer can query mempool UTXOs
 	if mempoolMgr != nil {

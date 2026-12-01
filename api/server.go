@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -52,6 +53,12 @@ type Server struct {
 	httpSrvMu    sync.Mutex
 	httpSrv      *http.Server
 	apiServerCfg config.APIServerConfig
+
+	inFlightRequests  atomic.Int64
+	accessLogEnabled  atomic.Bool
+	accessLogHashAddr atomic.Bool
+	accessLogWriterMu sync.Mutex
+	accessLogWriter   io.Writer
 }
 
 func NewServer(indexer *indexer.UTXOIndexer, metaStore *storage.MetaStore, stopCh <-chan struct{}) *Server {
@@ -65,6 +72,7 @@ func NewServer(indexer *indexer.UTXOIndexer, metaStore *storage.MetaStore, stopC
 		stopCh:      stopCh,
 	}
 
+	server.Router.Use(server.accessLogMiddleware())
 	server.setupRoutes()
 	return server
 }
@@ -643,7 +651,8 @@ func (s *Server) getBalance(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsafeValue parameter must be a valid integer"})
 		return
 	}
-	balance, _, err := s.indexer.GetBalanceWithMeta(c.Request.Context(), address, dustThreshold)
+	balance, meta, err := s.indexer.GetBalanceWithMeta(c.Request.Context(), address, dustThreshold)
+	recordAddressQueryAccessMeta(c, meta, int(balance.UTXOCount))
 	if err != nil {
 		s.writeAddressQueryError(c, err)
 		return
@@ -660,6 +669,7 @@ func (s *Server) getUTXOs(c *gin.Context) {
 	}
 
 	utxos, meta, err := s.indexer.GetUTXOsWithMeta(c.Request.Context(), address)
+	recordAddressQueryAccessMeta(c, meta, len(utxos))
 	if err != nil {
 		s.writeAddressQueryError(c, err)
 		return
@@ -683,7 +693,8 @@ func (s *Server) getSpendUTXOs(c *gin.Context) {
 		return
 	}
 
-	utxos, _, err := s.indexer.GetSpendUTXOsWithMeta(c.Request.Context(), address)
+	utxos, meta, err := s.indexer.GetSpendUTXOsWithMeta(c.Request.Context(), address)
+	recordAddressQueryAccessMeta(c, meta, len(utxos))
 	if err != nil {
 		s.writeAddressQueryError(c, err)
 		return
@@ -749,6 +760,8 @@ func (s *Server) ConfigureHTTPServer(cfg config.APIServerConfig) {
 	s.httpSrvMu.Lock()
 	s.apiServerCfg = cfg
 	s.httpSrvMu.Unlock()
+	s.accessLogEnabled.Store(cfg.AccessLogEnabled)
+	s.accessLogHashAddr.Store(cfg.AccessLogHashAddress)
 }
 
 func (s *Server) buildHTTPServer(addr string) *http.Server {
@@ -826,7 +839,8 @@ func (s *Server) getHistoryUTXOs(c *gin.Context) {
 	limit := c.DefaultQuery("limit", "10")
 	confirmedOnly := c.DefaultQuery("confirmedOnly", "false")
 	sortOrder := c.DefaultQuery("sort", "desc")
-	utxos, total, _, err := s.indexer.GetHistoryUTXOsWithMeta(c.Request.Context(), address, page, limit, confirmedOnly, sortOrder)
+	utxos, total, meta, err := s.indexer.GetHistoryUTXOsWithMeta(c.Request.Context(), address, page, limit, confirmedOnly, sortOrder)
+	recordAddressQueryAccessMeta(c, meta, len(utxos))
 	if err != nil {
 		s.writeAddressQueryError(c, err)
 		return
