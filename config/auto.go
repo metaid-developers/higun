@@ -47,6 +47,7 @@ type MemoryBudget struct {
 	CgroupLimitBytes      int64
 	EffectiveMemoryBytes  int64
 	GoMemoryLimitBytes    int64
+	GOGC                  int
 	ReserveBytes          int64
 	PebbleCacheBytes      int64
 	PebbleMemTableBytes   int64
@@ -81,31 +82,55 @@ func ChooseMemoryBudget(memoryGB int, cfg MemoryBudgetConfig) MemoryBudget {
 		memTablePercent = 8
 	}
 
+	pebbleCacheBytes := int64(float64(effective) * cachePercent / 100)
+	pebbleMemTableBytes := int64(float64(effective) * memTablePercent / 100)
+	reserveBytes := int64(float64(effective) * reservePercent / 100)
+
+	goBase := effective
+	if cfg.UseCgroupForGoLimit && cgroupLimit > 0 {
+		// Decouple Go heap soft limit from small memory_gb (which bounds Pebble
+		// cache/memtables) so containers with generous cgroup limits do not
+		// thrash GC on a tiny GOMEMLIMIT.
+		goBase = cgroupLimit
+		reserveBytes = int64(float64(cgroupLimit) * reservePercent / 100)
+	}
+	goLimitBytes := int64(float64(goBase) * goPercent / 100)
+	if cfg.UseCgroupForGoLimit && cgroupLimit > 0 {
+		maxSafeGo := cgroupLimit - reserveBytes - pebbleCacheBytes - pebbleMemTableBytes
+		if maxSafeGo > 0 && goLimitBytes > maxSafeGo {
+			goLimitBytes = maxSafeGo
+		}
+	}
+
 	return MemoryBudget{
 		ConfiguredMemoryBytes: configuredBytes,
 		CgroupLimitBytes:      cgroupLimit,
 		EffectiveMemoryBytes:  effective,
-		GoMemoryLimitBytes:    int64(float64(effective) * goPercent / 100),
-		ReserveBytes:          int64(float64(effective) * reservePercent / 100),
-		PebbleCacheBytes:      int64(float64(effective) * cachePercent / 100),
-		PebbleMemTableBytes:   int64(float64(effective) * memTablePercent / 100),
+		GoMemoryLimitBytes:    goLimitBytes,
+		GOGC:                  cfg.GOGC,
+		ReserveBytes:          reserveBytes,
+		PebbleCacheBytes:      pebbleCacheBytes,
+		PebbleMemTableBytes:   pebbleMemTableBytes,
 	}
 }
 
 func ApplyGoMemoryLimit(budget MemoryBudget) {
-	if budget.GoMemoryLimitBytes <= 0 {
-		return
+	if budget.GoMemoryLimitBytes > 0 {
+		previous := debug.SetMemoryLimit(budget.GoMemoryLimitBytes)
+		log.Printf(
+			"[MemoryBudget] Applied Go memory limit: previous=%d chosen=%d effective=%d configured=%d cgroup=%d reserve=%d",
+			previous,
+			budget.GoMemoryLimitBytes,
+			budget.EffectiveMemoryBytes,
+			budget.ConfiguredMemoryBytes,
+			budget.CgroupLimitBytes,
+			budget.ReserveBytes,
+		)
 	}
-	previous := debug.SetMemoryLimit(budget.GoMemoryLimitBytes)
-	log.Printf(
-		"[MemoryBudget] Applied Go memory limit: previous=%d chosen=%d effective=%d configured=%d cgroup=%d reserve=%d",
-		previous,
-		budget.GoMemoryLimitBytes,
-		budget.EffectiveMemoryBytes,
-		budget.ConfiguredMemoryBytes,
-		budget.CgroupLimitBytes,
-		budget.ReserveBytes,
-	)
+	if budget.GOGC > 0 {
+		prevGOGC := debug.SetGCPercent(budget.GOGC)
+		log.Printf("[MemoryBudget] Applied GOGC: previous=%d chosen=%d", prevGOGC, budget.GOGC)
+	}
 }
 
 func DetectCgroupLimitBytes(root string) int64 {

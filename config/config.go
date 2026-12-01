@@ -95,7 +95,9 @@ type DiagnosticsConfig struct {
 
 type MemoryBudgetConfig struct {
 	UseCgroupLimit        bool    `yaml:"use_cgroup_limit"`
+	UseCgroupForGoLimit   bool    `yaml:"use_cgroup_for_go_limit"`
 	GoMemoryLimitPercent  float64 `yaml:"go_memory_limit_percent"`
+	GOGC                  int     `yaml:"gogc"`
 	PebbleCachePercent    float64 `yaml:"pebble_cache_percent"`
 	PebbleMemTablePercent float64 `yaml:"pebble_memtable_percent"`
 	ReservePercent        float64 `yaml:"reserve_percent"`

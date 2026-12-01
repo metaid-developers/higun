@@ -355,7 +355,7 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
-	if cfg.MemoryBudget.ForceCgroupLimitBytes <= 0 && cfg.MemoryBudget.UseCgroupLimit {
+	if cfg.MemoryBudget.ForceCgroupLimitBytes <= 0 && (cfg.MemoryBudget.UseCgroupLimit || cfg.MemoryBudget.UseCgroupForGoLimit) {
 		cfg.MemoryBudget.ForceCgroupLimitBytes = config.DetectCgroupLimitBytes(cfg.MemoryBudget.CgroupRoot)
 	}
 	budget := config.ChooseMemoryBudget(cfg.MemoryGB, cfg.MemoryBudget)
