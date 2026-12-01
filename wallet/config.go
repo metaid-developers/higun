@@ -8,9 +8,10 @@ import (
 
 func FromAppConfig(cfg config.WalletGatewayConfig) Config {
 	out := Config{
-		Enabled: cfg.Enabled,
-		Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
-		Chains:  make(map[Chain]ChainConfig),
+		Enabled:                  cfg.Enabled,
+		Timeout:                  time.Duration(cfg.TimeoutSeconds) * time.Second,
+		MVCBroadcastVersionGuard: cfg.MVCBroadcastVersionGuard,
+		Chains:                   make(map[Chain]ChainConfig),
 	}
 	for rawChain, rawChainCfg := range cfg.Chains {
 		chain, ok := NormalizeChain(rawChain)

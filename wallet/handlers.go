@@ -261,6 +261,9 @@ func parseSortDefault(raw string) (string, *WalletError) {
 }
 
 func publicServiceError(err *WalletError) *WalletError {
+	if err.publicMessage && err.Message != "" {
+		return NewHTTPWalletError(err.HTTPStatus, err.Code, err.Message)
+	}
 	message := "internal wallet error"
 	switch err.Code {
 	case CodeCoreUnavailable:

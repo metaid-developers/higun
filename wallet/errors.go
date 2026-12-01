@@ -20,9 +20,10 @@ const (
 )
 
 type WalletError struct {
-	Code       int
-	Message    string
-	HTTPStatus int
+	Code          int
+	Message       string
+	HTTPStatus    int
+	publicMessage bool
 }
 
 func (e *WalletError) Error() string {
@@ -35,4 +36,8 @@ func NewWalletError(code int, message string) *WalletError {
 
 func NewHTTPWalletError(status int, code int, message string) *WalletError {
 	return &WalletError{Code: code, Message: message, HTTPStatus: status}
+}
+
+func newPublicHTTPWalletError(status int, code int, message string) *WalletError {
+	return &WalletError{Code: code, Message: message, HTTPStatus: status, publicMessage: true}
 }
