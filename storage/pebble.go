@@ -707,8 +707,15 @@ func (s *PebbleStore) getShard(key string) *pebble.DB {
 	return s.shards[h%uint64(len(s.shards))]
 }
 
+func (s *PebbleStore) getShardBytes(key []byte) *pebble.DB {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	h := xxhash.Sum64(key)
+	return s.shards[h%uint64(len(s.shards))]
+}
+
 func (s *PebbleStore) GetWithShard(key []byte) ([]byte, *pebble.DB, error) {
-	db := s.getShard(string(key))
+	db := s.getShardBytes(key)
 	value, closer, err := db.Get(key)
 	if err != nil {
 		if err == pebble.ErrNotFound {
@@ -718,6 +725,70 @@ func (s *PebbleStore) GetWithShard(key []byte) ([]byte, *pebble.DB, error) {
 	}
 	defer closer.Close()
 	return append([]byte(nil), value...), db, nil
+}
+
+// ViewWithShard invokes fn with the raw Pebble value slice without copying it
+// onto the Go heap. The slice is only valid for the duration of fn.
+func (s *PebbleStore) ViewWithShard(key []byte, fn func(value []byte) error) error {
+	if s == nil {
+		return ErrNotFound
+	}
+	db := s.getShardBytes(key)
+	value, closer, err := db.Get(key)
+	if err != nil {
+		if err == pebble.ErrNotFound {
+			return ErrNotFound
+		}
+		return err
+	}
+	defer closer.Close()
+	return fn(value)
+}
+
+// GetValueSize returns the byte length of the value stored for key without
+// copying the value onto the Go heap.
+func (s *PebbleStore) GetValueSize(key []byte) (int, error) {
+	if s == nil {
+		return 0, ErrNotFound
+	}
+	db := s.getShardBytes(key)
+	value, closer, err := db.Get(key)
+	if err != nil {
+		if err == pebble.ErrNotFound {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	size := len(value)
+	_ = closer.Close()
+	return size, nil
+}
+
+// ReadIfUnderLimit reads key and returns a copied byte slice if its length is
+// strictly below limit (or limit <= 0). When len(value) >= limit, it closes
+// the Pebble handle immediately without copying and returns exceeded=true along
+// with the exact value byte size so callers can gate heavy rows before
+// allocating or re-reading them.
+func (s *PebbleStore) ReadIfUnderLimit(key []byte, limit int) (data []byte, size int, exceeded bool, err error) {
+	if s == nil {
+		return nil, 0, false, ErrNotFound
+	}
+	db := s.getShardBytes(key)
+	value, closer, err := db.Get(key)
+	if err != nil {
+		if err == pebble.ErrNotFound {
+			return nil, 0, false, ErrNotFound
+		}
+		return nil, 0, false, err
+	}
+	size = len(value)
+	if limit > 0 && size >= limit {
+		_ = closer.Close()
+		return nil, size, true, nil
+	}
+	copied := append([]byte(nil), value...)
+	_ = closer.Close()
+	return copied, size, false, nil
 }
 
 // 估算统计

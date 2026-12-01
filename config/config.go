@@ -104,6 +104,35 @@ type MemoryBudgetConfig struct {
 	ForceCgroupLimitBytes int64   `yaml:"force_cgroup_limit_bytes"`
 }
 
+// AddressQueryConfig controls request coalescing, short-TTL caching, and
+// heavy-row concurrency isolation for address query endpoints (/utxos,
+// /balance, /utxos/spend, /utxos/history). All features default to disabled
+// (false / 0) so existing deployments preserve zero behavior change until
+// explicitly enabled.
+type AddressQueryConfig struct {
+	SingleflightEnabled    bool  `yaml:"singleflight_enabled"`
+	CacheTTLMS             int   `yaml:"cache_ttl_ms"`
+	CacheMaxEntries        int   `yaml:"cache_max_entries"`
+	CacheMaxBytes          int64 `yaml:"cache_max_bytes"`
+	HeavyRowThresholdBytes int   `yaml:"heavy_row_threshold_bytes"`
+	HeavyMaxConcurrency    int   `yaml:"heavy_max_concurrency"`
+	HeavyMaxWaitMS         int   `yaml:"heavy_max_wait_ms"`
+	RetryAfterSeconds      int   `yaml:"retry_after_seconds"`
+}
+
+// APIServerConfig configures HTTP server timeouts, graceful shutdown, and
+// optional structured access logging. Zero timeout fields keep Go's default
+// (unlimited) so unchanged configs preserve exact existing behavior.
+type APIServerConfig struct {
+	ReadHeaderTimeoutSeconds int  `yaml:"read_header_timeout_seconds"`
+	ReadTimeoutSeconds       int  `yaml:"read_timeout_seconds"`
+	WriteTimeoutSeconds      int  `yaml:"write_timeout_seconds"`
+	IdleTimeoutSeconds       int  `yaml:"idle_timeout_seconds"`
+	ShutdownTimeoutSeconds   int  `yaml:"shutdown_timeout_seconds"`
+	AccessLogEnabled         bool `yaml:"access_log_enabled"`
+	AccessLogHashAddress     bool `yaml:"access_log_hash_address"`
+}
+
 var GlobalConfig *Config
 var GlobalNetwork *chaincfg.Params
 
@@ -155,6 +184,12 @@ type Config struct {
 	UTXOValidationEnabled             bool                `yaml:"utxo_validation_enabled"`
 	UTXOValidationConcurrency         int                 `yaml:"utxo_validation_concurrency"`
 	UTXOValidationRPCTimeoutSeconds   int                 `yaml:"utxo_validation_rpc_timeout_seconds"`
+	UTXOValidationCacheEnabled        bool                `yaml:"utxo_validation_cache_enabled"`
+	UTXOValidationCacheMaxEntries     int                 `yaml:"utxo_validation_cache_max_entries"`
+	UTXOValidationCacheUnspentTTLMS   int                 `yaml:"utxo_validation_cache_unspent_ttl_ms"`
+	UTXOValidationCacheSpentTTLMS     int                 `yaml:"utxo_validation_cache_spent_ttl_ms"`
+	UTXOValidationMaxPerRequest       int                 `yaml:"utxo_validation_max_per_request"`
+	UTXOValidationRPCBatchSize        int                 `yaml:"utxo_validation_rpc_batch_size"`
 	// MVC swap 数据层(docs/swap-pool-data-requirements.md R4a):按白名单索引
 	// 合约(非标准脚本)UTXO。swap_script_hashes 为完整锁定脚本的 sha256 hex
 	// 列表(精确匹配);swap_codehashes 为脚本代码前缀的 hash160 hex 列表——
@@ -180,6 +215,8 @@ type Config struct {
 	Wallet                            WalletGatewayConfig `yaml:"wallet"`
 	Diagnostics                       DiagnosticsConfig   `yaml:"diagnostics"`
 	MemoryBudget                      MemoryBudgetConfig  `yaml:"memory_budget"`
+	AddressQuery                      AddressQueryConfig  `yaml:"address_query"`
+	APIServer                         APIServerConfig     `yaml:"api_server"`
 }
 
 // OrderbookContractConfig describes one whitelisted MetaContract family for

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"container/heap"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,82 @@ type Balance struct {
 	UnsafeFee               float64 `json:"unsafe_fee"`
 }
 
+const ctxCheckIntervalMask = 4095 // check ctx.Err() every 4096 segments
+
+// probeAddressRows inspects combined income + spend row byte size without
+// copying oversized rows. When threshold <= 0 it returns nil slices and
+// heavy=false so the caller performs normal reads. When light (< threshold),
+// it returns the already-copied small slices to avoid a second Pebble read.
+func (i *UTXOIndexer) probeAddressRows(addrKey []byte, threshold int) (incomeData, spendData []byte, totalBytes int, heavy bool) {
+	if threshold <= 0 {
+		return nil, nil, 0, false
+	}
+	var spendSize, incomeSize int
+	if i.spendStore != nil {
+		data, sz, exceeded, err := i.spendStore.ReadIfUnderLimit(addrKey, threshold)
+		if err == nil {
+			spendSize = sz
+			if exceeded {
+				if i.addressStore != nil {
+					if incSz, incErr := i.addressStore.GetValueSize(addrKey); incErr == nil {
+						incomeSize = incSz
+					}
+				}
+				return nil, nil, spendSize + incomeSize, true
+			}
+			spendData = data
+		}
+	}
+	remaining := threshold - spendSize
+	if remaining < 1 {
+		remaining = 1
+	}
+	if i.addressStore != nil {
+		data, sz, exceeded, err := i.addressStore.ReadIfUnderLimit(addrKey, remaining)
+		if err == nil {
+			incomeSize = sz
+			if exceeded {
+				return nil, nil, spendSize + incomeSize, true
+			}
+			incomeData = data
+		}
+	}
+	return incomeData, spendData, spendSize + incomeSize, false
+}
+
 func (i *UTXOIndexer) GetBalance(address string, dustThreshold int64) (balanceResult Balance, err error) {
+	return i.GetBalanceContext(context.Background(), address, dustThreshold)
+}
+
+func (i *UTXOIndexer) GetBalanceContext(ctx context.Context, address string, dustThreshold int64) (Balance, error) {
+	bal, _, err := i.GetBalanceWithMeta(ctx, address, dustThreshold)
+	return bal, err
+}
+
+func (i *UTXOIndexer) GetBalanceWithMeta(ctx context.Context, address string, dustThreshold int64) (Balance, AddressQueryMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Balance{}, AddressQueryMeta{}, err
+	}
+	guard := i.getAddressQueryGuard()
+	key := "balance:" + address + ":" + strconv.FormatInt(dustThreshold, 10)
+	val, meta, err := guard.Do(ctx, key, address, estimateBalanceBytes, func(execCtx context.Context) (any, AddressQueryMeta, error) {
+		bal, m, computeErr := i.computeBalance(execCtx, address, dustThreshold, guard)
+		return bal, m, computeErr
+	})
+	if err != nil {
+		return Balance{}, meta, err
+	}
+	bal, _ := val.(Balance)
+	return bal, meta, nil
+}
+
+func (i *UTXOIndexer) computeBalance(ctx context.Context, address string, dustThreshold int64, guard *AddressQueryGuard) (balanceResult Balance, meta AddressQueryMeta, err error) {
+	if err = ctx.Err(); err != nil {
+		return Balance{}, meta, err
+	}
 	mempoolIncomeData := map[string]string(nil)
 	mempoolSpendData := map[string]string(nil)
 	if i.mempoolManager != nil {
@@ -55,28 +131,67 @@ func (i *UTXOIndexer) GetBalance(address string, dustThreshold int64) (balanceRe
 					Balance:                 float64(confirmedBalance) / 1e8,
 					UTXOCount:               row.UTXOCount,
 				}
-				return
+				return balanceResult, meta, nil
 			}
 		} else if !errors.Is(rowErr, storage.ErrNotFound) {
-			err = rowErr
-			return
+			return Balance{}, meta, rowErr
 		}
 	}
 
-	balanceResult, err = i.getBalanceFromHistory(address, dustThreshold)
+	balanceResult, meta, err = i.getBalanceFromHistoryContext(ctx, address, dustThreshold, guard, mempoolIncomeData, mempoolSpendData)
 	if err != nil {
-		return
+		return Balance{}, meta, err
 	}
 	if i.balanceStore != nil && noMempoolActivity && !i.isBalanceIndexReady() && i.trackedBalanceRowsMaintained() {
 		if cacheErr := i.putTrackedAddressBalance(address, int64(balanceResult.ConfirmedBalanceSatoshi), balanceResult.UTXOCount); cacheErr != nil {
 			log.Printf("[BalanceIndex] failed to cache confirmed balance row for %s: %v", address, cacheErr)
 		}
 	}
-	return
+	return balanceResult, meta, nil
 }
 
 func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64) (balanceResult Balance, err error) {
+	var mempoolIncomeData, mempoolSpendData map[string]string
+	if i.mempoolManager != nil {
+		mempoolIncomeData, mempoolSpendData = i.mempoolManager.GetDataByAddress(address)
+	}
+	bal, _, err := i.getBalanceFromHistoryContext(context.Background(), address, dustThreshold, nil, mempoolIncomeData, mempoolSpendData)
+	return bal, err
+}
+
+func (i *UTXOIndexer) getBalanceFromHistoryContext(
+	ctx context.Context,
+	address string,
+	dustThreshold int64,
+	guard *AddressQueryGuard,
+	mempoolIncomeData map[string]string,
+	mempoolSpendData map[string]string,
+) (balanceResult Balance, meta AddressQueryMeta, err error) {
+	if err = ctx.Err(); err != nil {
+		return Balance{}, meta, err
+	}
 	addrKey := []byte(address)
+
+	threshold := guard.HeavyThresholdBytes()
+	var data, spendData []byte
+	var probedLight bool
+	if threshold > 0 {
+		incLight, spLight, totalBytes, heavy := i.probeAddressRows(addrKey, threshold)
+		meta.RowBytes = totalBytes
+		meta.Heavy = heavy
+		if heavy {
+			release, acqErr := guard.AcquireHeavy(ctx)
+			if acqErr != nil {
+				return Balance{}, meta, acqErr
+			}
+			defer release()
+		} else {
+			data = incLight
+			spendData = spLight
+			probedLight = true
+		}
+	}
+
 	spendMap := make(map[string]struct{})
 	var income int64
 	var spend int64
@@ -87,9 +202,20 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 	var unsafeFee int64
 	mempoolCheckTxMap := make(map[string]int64)
 
-	spendData, _, err := i.spendStore.GetWithShard(addrKey)
-	if err == nil {
-		for _, spendTx := range strings.Split(string(spendData), ",") {
+	if !probedLight {
+		var spErr error
+		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
+		if spErr != nil {
+			spendData = nil
+		}
+	}
+	if len(spendData) > 0 {
+		for idx, spendTx := range strings.Split(string(spendData), ",") {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return Balance{}, meta, err
+				}
+			}
 			if spendTx == "" {
 				continue
 			}
@@ -104,10 +230,22 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 
 	// Get with shard info for debugging
 	incomeMap := make(map[string]struct{})
-	data, _, err := i.addressStore.GetWithShard(addrKey)
-	if err == nil {
+	if !probedLight {
+		var incErr error
+		data, _, incErr = i.addressStore.GetWithShard(addrKey)
+		if incErr != nil {
+			data = nil
+		}
+		meta.RowBytes = len(data) + len(spendData)
+	}
+	if len(data) > 0 {
 		parts := strings.Split(string(data), ",")
-		for _, part := range parts {
+		for idx, part := range parts {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return Balance{}, meta, err
+				}
+			}
 			incomes := strings.Split(part, "@")
 			if len(incomes) < 3 {
 				continue
@@ -118,8 +256,8 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 			}
 			incomeMap[key] = struct{}{}
 
-			in, err := strconv.ParseInt(incomes[2], 10, 64)
-			if err != nil {
+			in, parseErr := strconv.ParseInt(incomes[2], 10, 64)
+			if parseErr != nil {
 				continue
 			}
 			if _, exists := spendMap[key]; exists {
@@ -135,22 +273,22 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 			mempoolCheckTxMap[key] = in
 		}
 	}
+	if err = ctx.Err(); err != nil {
+		return Balance{}, meta, err
+	}
 	balance := income - spend
 	// Convert to BTC unit (1 BTC = 100,000,000 satoshis)
 	btcBalance := float64(balance) / 1e8
 
 	// Check if mempool manager is available before using it
-	var mempoolIncomeData, mempoolSpendData map[string]string
 	var mempoolIncomeList []common.Utxo
 	if i.mempoolManager != nil {
-		mempoolIncomeData, mempoolSpendData = i.mempoolManager.GetDataByAddress(address)
 		mempoolIncomeList = getUtxoFromMempoolIncomeMap(mempoolIncomeData)
 	}
-	//mempoolIncomeList, err := i.mempoolManager.GetUTXOsByAddress(address)
 
 	for _, utxo := range mempoolIncomeList {
-		in, err := strconv.ParseInt(utxo.Amount, 10, 64)
-		if err != nil {
+		in, parseErr := strconv.ParseInt(utxo.Amount, 10, 64)
+		if parseErr != nil {
 			continue
 		}
 		// Check if mempool income is already in confirmed UTXOs
@@ -168,13 +306,6 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 		}
 		mempoolCheckTxMap[utxo.TxID] = in
 	}
-	// Check if mempool is spent - only process if mempool manager is available
-	//if len(mempoolCheckTxMap) > 0 {
-	// var list []string
-	// for txPoint := range mempoolCheckTxMap {
-	// 	list = append(list, txPoint)
-	// }
-	// mempoolSpendMap, _ := i.mempoolManager.GetSpendUTXOs(list)
 	var mempoolSpendMap map[string]struct{}
 	if i.mempoolManager != nil && mempoolSpendData != nil {
 		mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
@@ -196,7 +327,6 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 			}
 		}
 	}
-	//}
 	lastBalance := balance + mempoolIncome - mempoolSpend
 	balanceResult = Balance{
 		ConfirmedBalanceSatoshi: uint64(balance),
@@ -216,7 +346,7 @@ func (i *UTXOIndexer) getBalanceFromHistory(address string, dustThreshold int64)
 	spendMap = nil
 	mempoolCheckTxMap = nil
 	incomeMap = nil
-	return balanceResult, nil
+	return balanceResult, meta, nil
 }
 func getUtxoFromMempoolIncomeMap(data map[string]string) (mempoolIncomeList []common.Utxo) {
 	//eg: data: map[bcrt1q2mvt4fkmp94hd2tx9ruj8g7na53kp4mqrq7n3n_927ba3f10f7003b3bc023cc12d047ec76c0984a669523407af6760afa3153b06:1_1763563228:69999577]
@@ -251,8 +381,63 @@ func getUtxoFromMempoolSpendMap(data map[string]string) (mempoolSpendMap map[str
 	return mempoolSpendMap
 }
 func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
-	// 1. Get confirmed UTXOs
+	return i.GetUTXOsContext(context.Background(), address)
+}
+
+func (i *UTXOIndexer) GetUTXOsContext(ctx context.Context, address string) ([]UTXO, error) {
+	utxos, _, err := i.GetUTXOsWithMeta(ctx, address)
+	return utxos, err
+}
+
+func (i *UTXOIndexer) GetUTXOsWithMeta(ctx context.Context, address string) ([]UTXO, AddressQueryMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, AddressQueryMeta{}, err
+	}
+	guard := i.getAddressQueryGuard()
+	key := "utxos:" + address
+	val, meta, err := guard.Do(ctx, key, address, estimateUTXOsBytes, func(execCtx context.Context) (any, AddressQueryMeta, error) {
+		utxos, m, computeErr := i.computeUTXOs(execCtx, address, guard)
+		return utxos, m, computeErr
+	})
+	if err != nil {
+		return nil, meta, err
+	}
+	utxos, _ := val.([]UTXO)
+	if guard != nil {
+		utxos = cloneUTXOs(utxos)
+	}
+	return utxos, meta, nil
+}
+
+func (i *UTXOIndexer) computeUTXOs(ctx context.Context, address string, guard *AddressQueryGuard) (result []UTXO, meta AddressQueryMeta, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, meta, err
+	}
+	// 1. Probe row sizes before copying large values; gate heavy rows behind semaphore
 	addrKey := []byte(address)
+	threshold := guard.HeavyThresholdBytes()
+	var data, spendData []byte
+	var probedLight bool
+	if threshold > 0 {
+		incLight, spLight, totalBytes, heavy := i.probeAddressRows(addrKey, threshold)
+		meta.RowBytes = totalBytes
+		meta.Heavy = heavy
+		if heavy {
+			release, acqErr := guard.AcquireHeavy(ctx)
+			if acqErr != nil {
+				return nil, meta, acqErr
+			}
+			defer release()
+		} else {
+			data = incLight
+			spendData = spLight
+			probedLight = true
+		}
+	}
+
 	spendMap := make(map[string]struct{})
 	incomeMap := make(map[string]struct{})
 	mempoolCheckTxMap := make(map[string]int64)
@@ -262,35 +447,43 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 	if i.mempoolManager != nil {
 		mempoolIncomeData, mempoolSpendData = i.mempoolManager.GetDataByAddress(address)
 		mempoolIncomeList := getUtxoFromMempoolIncomeMap(mempoolIncomeData)
-		//mempoolIncomeList, err := i.mempoolManager.GetUTXOsByAddress(address)
-		if err == nil {
-			for _, utxo := range mempoolIncomeList {
-				txArray := strings.Split(utxo.TxID, ":")
-				if len(txArray) < 2 {
-					continue
-				}
-				amount, err := strconv.ParseInt(utxo.Amount, 10, 64)
-				if err != nil {
-					continue
-				}
-				utxos = append(utxos, UTXO{
-					TxID:      txArray[0],
-					Index:     txArray[1],
-					Amount:    uint64(amount),
-					IsMempool: true,
-				})
-				incomeMap[utxo.TxID] = struct{}{}
-				mempoolCheckTxMap[utxo.TxID] = amount
+		for _, utxo := range mempoolIncomeList {
+			txArray := strings.Split(utxo.TxID, ":")
+			if len(txArray) < 2 {
+				continue
 			}
-
+			amount, parseErr := strconv.ParseInt(utxo.Amount, 10, 64)
+			if parseErr != nil {
+				continue
+			}
+			utxos = append(utxos, UTXO{
+				TxID:      txArray[0],
+				Index:     txArray[1],
+				Amount:    uint64(amount),
+				IsMempool: true,
+			})
+			incomeMap[utxo.TxID] = struct{}{}
+			mempoolCheckTxMap[utxo.TxID] = amount
 		}
 	}
 
-	data, _, _ := i.addressStore.GetWithShard(addrKey)
+	if !probedLight {
+		data, _, _ = i.addressStore.GetWithShard(addrKey)
+		var spErr error
+		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
+		if spErr != nil {
+			spendData = nil
+		}
+		meta.RowBytes = len(data) + len(spendData)
+	}
 	// Get spent UTXOs
-	spendData, _, err := i.spendStore.GetWithShard(addrKey)
-	if err == nil {
-		for _, spendTx := range strings.Split(string(spendData), ",") {
+	if len(spendData) > 0 {
+		for idx, spendTx := range strings.Split(string(spendData), ",") {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, meta, err
+				}
+			}
 			if spendTx == "" {
 				continue
 			}
@@ -303,9 +496,14 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 		}
 	}
 	// Process confirmed UTXOs
-	if data != nil {
+	if len(data) > 0 {
 		parts := strings.Split(string(data), ",")
-		for _, part := range parts {
+		for idx, part := range parts {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, meta, err
+				}
+			}
 			incomes := strings.Split(part, "@")
 			if len(incomes) < 3 {
 				continue
@@ -316,8 +514,8 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 			}
 			incomeMap[key] = struct{}{}
 
-			in, err := strconv.ParseInt(incomes[2], 10, 64)
-			if err != nil {
+			in, parseErr := strconv.ParseInt(incomes[2], 10, 64)
+			if parseErr != nil {
 				continue
 			}
 			if _, exists := spendMap[key]; exists {
@@ -335,13 +533,11 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 			mempoolCheckTxMap[key] = in
 		}
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, meta, err
+	}
 	// Check if mempool is spent
 	if len(mempoolCheckTxMap) > 0 {
-		// var list []string
-		// for txPoint := range mempoolCheckTxMap {
-		// 	list = append(list, txPoint)
-		// }
-		// mempoolSpendMap, _ := i.mempoolManager.GetSpendUTXOs(list)
 		var mempoolSpendMap map[string]struct{}
 		if i.mempoolManager != nil && mempoolSpendData != nil {
 			mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
@@ -353,7 +549,6 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 				spendMap[txPoint] = struct{}{}
 			}
 		}
-
 	}
 	// Final filter
 	for _, utxo := range utxos {
@@ -362,85 +557,222 @@ func (i *UTXOIndexer) GetUTXOs(address string) (result []UTXO, err error) {
 		}
 		result = append(result, utxo)
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, meta, err
+	}
 	i.decorateUTXOs(result)
 	// Clean up memory
 	mempoolCheckTxMap = nil
 	spendMap = nil
 	incomeMap = nil
-	return i.filterConfirmedUTXOsWithValidator(address, result)
+	filtered, valErr := i.filterConfirmedUTXOsWithValidatorContext(ctx, address, result, &meta)
+	return filtered, meta, valErr
 }
 
 func (i *UTXOIndexer) filterConfirmedUTXOsWithValidator(address string, utxos []UTXO) ([]UTXO, error) {
+	return i.filterConfirmedUTXOsWithValidatorContext(context.Background(), address, utxos, nil)
+}
+
+func (i *UTXOIndexer) filterConfirmedUTXOsWithValidatorContext(ctx context.Context, address string, utxos []UTXO, meta *AddressQueryMeta) ([]UTXO, error) {
 	if !i.validateConfirmedUTXOs || i.utxoValidator == nil || len(utxos) == 0 {
 		return utxos, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	valCache, maxPerReq, rpcBatchSize := i.getUTXOValidationSettings()
 	keep := make([]bool, len(utxos))
-	jobs := make(chan int)
-	var confirmedCount int
+	type pendingValidation struct {
+		idx  int
+		vout uint32
+	}
+	toCheck := make([]pendingValidation, 0, len(utxos))
+	cacheHits := 0
+	skipped := 0
+
 	for idx, utxo := range utxos {
 		if utxo.IsMempool {
 			keep[idx] = true
 			continue
 		}
-		confirmedCount++
-	}
-	if confirmedCount == 0 {
-		return utxos, nil
-	}
-
-	workers := i.utxoValidationWorkers
-	if workers <= 0 {
-		workers = 8
-	}
-	if workers > confirmedCount {
-		workers = confirmedCount
-	}
-
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-	setErr := func(err error) {
-		if err == nil {
-			return
+		vout64, parseErr := strconv.ParseUint(utxo.Index, 10, 32)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse confirmed utxo index %s:%s: %w", utxo.TxID, utxo.Index, parseErr)
 		}
-		errOnce.Do(func() {
-			firstErr = err
-		})
-	}
-
-	for worker := 0; worker < workers; worker++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				utxo := utxos[idx]
-				vout, parseErr := strconv.ParseUint(utxo.Index, 10, 32)
-				if parseErr != nil {
-					setErr(fmt.Errorf("parse confirmed utxo index %s:%s: %w", utxo.TxID, utxo.Index, parseErr))
-					continue
-				}
-				unspent, validateErr := i.ValidateConfirmedUTXO(utxo.TxID, uint32(vout), address, utxo.Amount)
-				if validateErr != nil {
-					setErr(fmt.Errorf("validate confirmed utxo %s:%s: %w", utxo.TxID, utxo.Index, validateErr))
-					continue
-				}
-				keep[idx] = unspent
+		vout := uint32(vout64)
+		if valCache != nil {
+			if cachedUnspent, ok := valCache.get(utxo.TxID, vout, address, utxo.Amount); ok {
+				keep[idx] = cachedUnspent
+				cacheHits++
+				continue
 			}
-		}()
-	}
-
-	for idx, utxo := range utxos {
-		if utxo.IsMempool {
+		}
+		if maxPerReq > 0 && len(toCheck) >= maxPerReq {
+			keep[idx] = true
+			skipped++
 			continue
 		}
-		jobs <- idx
+		toCheck = append(toCheck, pendingValidation{idx: idx, vout: vout})
 	}
-	close(jobs)
-	wg.Wait()
+	if skipped > 0 {
+		i.utxoValidationSkippedTotal.Add(int64(skipped))
+	}
 
-	if firstErr != nil {
-		return nil, firstErr
+	if len(toCheck) > 0 {
+		valCtx, valCancel := context.WithCancel(ctx)
+		defer valCancel()
+
+		var wg sync.WaitGroup
+		var errOnce sync.Once
+		var firstErr error
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errOnce.Do(func() {
+				firstErr = err
+				valCancel()
+			})
+		}
+
+		batchValidator, canBatch := i.utxoValidator.(ConfirmedUTXOBatchValidator)
+		if canBatch && rpcBatchSize > 1 {
+			type batchChunk struct {
+				entries []pendingValidation
+			}
+			chunkCount := (len(toCheck) + rpcBatchSize - 1) / rpcBatchSize
+			chunks := make(chan batchChunk, chunkCount)
+			for start := 0; start < len(toCheck); start += rpcBatchSize {
+				end := start + rpcBatchSize
+				if end > len(toCheck) {
+					end = len(toCheck)
+				}
+				chunks <- batchChunk{entries: toCheck[start:end]}
+			}
+			close(chunks)
+
+			workers := i.utxoValidationWorkers
+			if workers <= 0 {
+				workers = 8
+			}
+			if workers > chunkCount {
+				workers = chunkCount
+			}
+			for worker := 0; worker < workers; worker++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-valCtx.Done():
+							return
+						case chunk, ok := <-chunks:
+							if !ok {
+								return
+							}
+							if valCtx.Err() != nil {
+								return
+							}
+							reqItems := make([]UTXOValidationItem, len(chunk.entries))
+							for k, entry := range chunk.entries {
+								u := utxos[entry.idx]
+								reqItems[k] = UTXOValidationItem{
+									TxID:    u.TxID,
+									Index:   entry.vout,
+									Address: address,
+									Amount:  u.Amount,
+								}
+							}
+							i.utxoValidationRPCCalls.Add(1)
+							results, validateErr := batchValidator.ValidateUTXOsBatch(valCtx, reqItems)
+							if validateErr != nil {
+								setErr(fmt.Errorf("batch validate confirmed utxos (%d items): %w", len(reqItems), validateErr))
+								return
+							}
+							if len(results) != len(chunk.entries) {
+								setErr(fmt.Errorf("batch validate confirmed utxos returned %d results for %d items", len(results), len(chunk.entries)))
+								return
+							}
+							for k, entry := range chunk.entries {
+								unspent := results[k]
+								keep[entry.idx] = unspent
+								if valCache != nil {
+									u := utxos[entry.idx]
+									valCache.set(u.TxID, entry.vout, address, u.Amount, unspent)
+								}
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		} else {
+			jobs := make(chan pendingValidation, len(toCheck))
+			workers := i.utxoValidationWorkers
+			if workers <= 0 {
+				workers = 8
+			}
+			if workers > len(toCheck) {
+				workers = len(toCheck)
+			}
+			for worker := 0; worker < workers; worker++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-valCtx.Done():
+							return
+						case entry, ok := <-jobs:
+							if !ok {
+								return
+							}
+							if valCtx.Err() != nil {
+								return
+							}
+							utxo := utxos[entry.idx]
+							i.utxoValidationRPCCalls.Add(1)
+							unspent, validateErr := i.ValidateConfirmedUTXOContext(valCtx, utxo.TxID, entry.vout, address, utxo.Amount)
+							if validateErr != nil {
+								setErr(fmt.Errorf("validate confirmed utxo %s:%s: %w", utxo.TxID, utxo.Index, validateErr))
+								return
+							}
+							keep[entry.idx] = unspent
+							if valCache != nil {
+								valCache.set(utxo.TxID, entry.vout, address, utxo.Amount, unspent)
+							}
+						}
+					}
+				}()
+			}
+		DispatchLoop:
+			for _, entry := range toCheck {
+				select {
+				case <-valCtx.Done():
+					break DispatchLoop
+				case jobs <- entry:
+				}
+			}
+			close(jobs)
+			wg.Wait()
+		}
+
+		if firstErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	if meta != nil {
+		meta.ValidationChecked = len(toCheck)
+		meta.ValidationCacheHits = cacheHits
+		meta.ValidationSkipped = skipped
 	}
 
 	filtered := make([]UTXO, 0, len(utxos))
@@ -466,20 +798,63 @@ func (i *UTXOIndexer) filterConfirmedUTXOsWithValidator(address string, utxos []
 }
 
 func (i *UTXOIndexer) GetSpendUTXOs(address string) (utxos []string, err error) {
-	// 1. Get confirmed UTXOs
+	return i.GetSpendUTXOsContext(context.Background(), address)
+}
+
+func (i *UTXOIndexer) GetSpendUTXOsContext(ctx context.Context, address string) ([]string, error) {
+	utxos, _, err := i.GetSpendUTXOsWithMeta(ctx, address)
+	return utxos, err
+}
+
+func (i *UTXOIndexer) GetSpendUTXOsWithMeta(ctx context.Context, address string) (utxos []string, meta AddressQueryMeta, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, meta, err
+	}
 	addrKey := []byte(address)
-	// Get spent UTXOs
-	spendData, _, err := i.spendStore.GetWithShard(addrKey)
-	if err == nil {
-		for _, spendTx := range strings.Split(string(spendData), ",") {
-			if spendTx == "" {
-				continue
+	guard := i.getAddressQueryGuard()
+	threshold := guard.HeavyThresholdBytes()
+	var spendData []byte
+	var probedLight bool
+	if threshold > 0 && i.spendStore != nil {
+		lightData, sz, exceeded, rErr := i.spendStore.ReadIfUnderLimit(addrKey, threshold)
+		if rErr == nil {
+			meta.RowBytes = sz
+			meta.Heavy = exceeded
+			if exceeded {
+				release, acqErr := guard.AcquireHeavy(ctx)
+				if acqErr != nil {
+					return nil, meta, acqErr
+				}
+				defer release()
+			} else {
+				spendData = lightData
+				probedLight = true
 			}
-			utxos = append(utxos, spendTx)
 		}
 	}
-
-	return utxos, nil
+	if !probedLight {
+		var spErr error
+		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
+		if spErr != nil {
+			return nil, meta, nil
+		}
+		meta.RowBytes = len(spendData)
+	}
+	for idx, spendTx := range strings.Split(string(spendData), ",") {
+		if idx&ctxCheckIntervalMask == 0 {
+			if err = ctx.Err(); err != nil {
+				return nil, meta, err
+			}
+		}
+		if spendTx == "" {
+			continue
+		}
+		utxos = append(utxos, spendTx)
+	}
+	return utxos, meta, nil
 }
 
 type UTXO struct {
@@ -572,13 +947,37 @@ func (i *UTXOIndexer) GetHistoryUTXOs(address string, pageStr string, limitStr s
 }
 
 func (i *UTXOIndexer) GetHistoryUTXOsWithOptions(address string, pageStr string, limitStr string, confirmedOnlyStr string, sortStr string) ([]HistoryTx, int64, error) {
-	txs, err := i.GetHistoryTxList(address)
-	if err != nil {
-		return nil, 0, err
+	txs, total, _, err := i.GetHistoryUTXOsWithMeta(context.Background(), address, pageStr, limitStr, confirmedOnlyStr, sortStr)
+	return txs, total, err
+}
+
+func (i *UTXOIndexer) GetHistoryUTXOsWithOptionsContext(ctx context.Context, address string, pageStr string, limitStr string, confirmedOnlyStr string, sortStr string) ([]HistoryTx, int64, error) {
+	txs, total, _, err := i.GetHistoryUTXOsWithMeta(ctx, address, pageStr, limitStr, confirmedOnlyStr, sortStr)
+	return txs, total, err
+}
+
+func (i *UTXOIndexer) GetHistoryUTXOsWithMeta(ctx context.Context, address string, pageStr string, limitStr string, confirmedOnlyStr string, sortStr string) ([]HistoryTx, int64, AddressQueryMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, AddressQueryMeta{}, err
+	}
+	guard := i.getAddressQueryGuard()
+	key := "history:" + address
+	val, meta, err := guard.Do(ctx, key, address, func(v any) int64 {
+		txs, _ := v.([]HistoryTx)
+		return int64(len(txs))*192 + 256
+	}, func(execCtx context.Context) (any, AddressQueryMeta, error) {
+		return i.computeHistoryTxList(execCtx, address, guard)
+	})
+	if err != nil {
+		return nil, 0, meta, err
+	}
+	txs, _ := val.([]HistoryTx)
 	options := normalizeHistoryQueryOptions(pageStr, limitStr, confirmedOnlyStr, sortStr)
 	page, total := filterSortPaginateHistoryTxs(txs, options)
-	return page, total, nil
+	return page, total, meta, nil
 }
 
 type HistoryUTXO struct {
@@ -846,7 +1245,35 @@ func validHistoryTxID(txid string) bool {
 }
 
 func (i *UTXOIndexer) GetHistoryTxList(address string) (txs []HistoryTx, err error) {
+	txs, _, err = i.computeHistoryTxList(context.Background(), address, nil)
+	return txs, err
+}
+
+func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, guard *AddressQueryGuard) (txs []HistoryTx, meta AddressQueryMeta, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, meta, err
+	}
 	addrKey := []byte(address)
+	threshold := guard.HeavyThresholdBytes()
+	var data, spendData []byte
+	var probedLight bool
+	if threshold > 0 {
+		incLight, spLight, totalBytes, heavy := i.probeAddressRows(addrKey, threshold)
+		meta.RowBytes = totalBytes
+		meta.Heavy = heavy
+		if heavy {
+			release, acqErr := guard.AcquireHeavy(ctx)
+			if acqErr != nil {
+				return nil, meta, acqErr
+			}
+			defer release()
+		} else {
+			data = incLight
+			spendData = spLight
+			probedLight = true
+		}
+	}
+
 	txMap := make(map[string]*HistoryTx)
 	outpointAmountMap := make(map[string]uint64)
 
@@ -867,16 +1294,23 @@ func (i *UTXOIndexer) GetHistoryTxList(address string) (txs []HistoryTx, err err
 	}
 
 	// 1. Confirmed Income
-	data, _, _ := i.addressStore.GetWithShard(addrKey)
-	if data != nil {
+	if !probedLight {
+		data, _, _ = i.addressStore.GetWithShard(addrKey)
+	}
+	if len(data) > 0 {
 		parts := strings.Split(string(data), ",")
-		for _, part := range parts {
+		for idx, part := range parts {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, meta, err
+				}
+			}
 			incomes := strings.Split(part, "@")
 			if len(incomes) < 4 {
 				continue
 			}
-			amount, err := strconv.ParseUint(incomes[2], 10, 64)
-			if err != nil {
+			amount, parseErr := strconv.ParseUint(incomes[2], 10, 64)
+			if parseErr != nil {
 				continue
 			}
 			timestamp, _ := strconv.ParseInt(incomes[3], 10, 64)
@@ -932,9 +1366,21 @@ func (i *UTXOIndexer) GetHistoryTxList(address string) (txs []HistoryTx, err err
 	}
 
 	// 3. Confirmed Spend
-	spendData, _, err := i.spendStore.GetWithShard(addrKey)
-	if err == nil {
-		for _, spendTx := range strings.Split(string(spendData), ",") {
+	if !probedLight {
+		var spErr error
+		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
+		if spErr != nil {
+			spendData = nil
+		}
+		meta.RowBytes = len(data) + len(spendData)
+	}
+	if len(spendData) > 0 {
+		for idx, spendTx := range strings.Split(string(spendData), ",") {
+			if idx&ctxCheckIntervalMask == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, meta, err
+				}
+			}
 			if spendTx == "" {
 				continue
 			}
@@ -974,7 +1420,7 @@ func (i *UTXOIndexer) GetHistoryTxList(address string) (txs []HistoryTx, err err
 		return txs[i].TimestampUnix > txs[j].TimestampUnix
 	})
 
-	return txs, nil
+	return txs, meta, nil
 }
 
 // GetIncomeStore 获取addressStore用于查询收入UTXO

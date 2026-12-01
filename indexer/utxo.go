@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +36,28 @@ type ConfirmedUTXODetailValidator interface {
 	ValidateUTXO(txID string, index uint32, address string, amount uint64) (bool, error)
 }
 
+type ConfirmedUTXOContextValidator interface {
+	IsUnspentContext(ctx context.Context, txID string, index uint32) (bool, error)
+}
+
+type ConfirmedUTXODetailContextValidator interface {
+	ValidateUTXOContext(ctx context.Context, txID string, index uint32, address string, amount uint64) (bool, error)
+}
+
+// UTXOValidationItem describes one confirmed UTXO to validate against the node.
+type UTXOValidationItem struct {
+	TxID    string
+	Index   uint32
+	Address string
+	Amount  uint64
+}
+
+// ConfirmedUTXOBatchValidator optionally validates a batch of confirmed UTXOs
+// in a single JSON-RPC batch call.
+type ConfirmedUTXOBatchValidator interface {
+	ValidateUTXOsBatch(ctx context.Context, items []UTXOValidationItem) ([]bool, error)
+}
+
 type UTXOIndexer struct {
 	utxoStore               *storage.PebbleStore
 	addressStore            *storage.PebbleStore
@@ -52,10 +75,16 @@ type UTXOIndexer struct {
 	params                  config.IndexerParams
 	mempoolManager          MempoolManager   // Use interface type instead of interface{}
 	blockchainClient        BlockchainClient // RPC client for warmup
-	utxoValidator           ConfirmedUTXOValidator
-	validateConfirmedUTXOs  bool
-	utxoValidationWorkers   int
-	spendNodeResolver       ConfirmedSpendNodeResolver // node fallback for unresolvable spend inputs
+	utxoValidator              ConfirmedUTXOValidator
+	validateConfirmedUTXOs     bool
+	utxoValidationWorkers      int
+	utxoValidationMu           sync.RWMutex
+	utxoValidationCache        *utxoValidationCache
+	utxoValidationMaxPerReq    int
+	utxoValidationRPCBatchSize int
+	utxoValidationRPCCalls     atomic.Int64
+	utxoValidationSkippedTotal atomic.Int64
+	spendNodeResolver          ConfirmedSpendNodeResolver // node fallback for unresolvable spend inputs
 	// Memory UTXO cache for performance
 	memUTXO         sync.Map // key: "txid:index" -> value: "address@amount@blockTime"
 	memUTXOCount    int64    // Number of UTXOs in memory
@@ -82,6 +111,11 @@ type UTXOIndexer struct {
 	// dropped, for the balance patrol's priority sampling. Initialized with
 	// the indexer; only consumed when the patrol is enabled.
 	patrolDrops *patrolDropQueue
+
+	// queryGuard coordinates address query coalescing, short-TTL caching, and
+	// heavy-row concurrency limiting (nil when all guard options are disabled).
+	queryGuardMu sync.RWMutex
+	queryGuard   *AddressQueryGuard
 
 	// balanceReplayGuard is armed at construction and consumed by the first
 	// non-reindex delta application: the block processed right after a
@@ -171,12 +205,134 @@ func (i *UTXOIndexer) SetConfirmedUTXOValidator(validator ConfirmedUTXOValidator
 	i.utxoValidationWorkers = workers
 }
 
+func (i *UTXOIndexer) ConfigureAddressQueryGuard(cfg config.AddressQueryConfig) {
+	if i == nil {
+		return
+	}
+	guard := NewAddressQueryGuard(cfg)
+	i.queryGuardMu.Lock()
+	i.queryGuard = guard
+	i.queryGuardMu.Unlock()
+}
+
+func (i *UTXOIndexer) getAddressQueryGuard() *AddressQueryGuard {
+	if i == nil {
+		return nil
+	}
+	i.queryGuardMu.RLock()
+	g := i.queryGuard
+	i.queryGuardMu.RUnlock()
+	return g
+}
+
+func (i *UTXOIndexer) AddressQueryStats() AddressQueryStats {
+	return i.getAddressQueryGuard().Stats()
+}
+
+func (i *UTXOIndexer) InvalidateAddressQueryCache(address string) {
+	if g := i.getAddressQueryGuard(); g != nil {
+		g.InvalidateAddress(address)
+	}
+}
+
+func (i *UTXOIndexer) InvalidateAllAddressQueryCache() {
+	if g := i.getAddressQueryGuard(); g != nil {
+		g.InvalidateAll()
+	}
+}
+
+func (i *UTXOIndexer) ConfigureUTXOValidationCache(cfg UTXOValidationCacheConfig) {
+	if i == nil {
+		return
+	}
+	var cache *utxoValidationCache
+	if cfg.CacheEnabled {
+		cache = newUTXOValidationCache(cfg.MaxEntries, cfg.UnspentTTLMS, cfg.SpentTTLMS)
+	}
+	maxPerReq := cfg.MaxPerRequest
+	if maxPerReq < 0 {
+		maxPerReq = 0
+	}
+	batchSz := cfg.RPCBatchSize
+	if batchSz < 0 {
+		batchSz = 0
+	}
+	i.utxoValidationMu.Lock()
+	i.utxoValidationCache = cache
+	i.utxoValidationMaxPerReq = maxPerReq
+	i.utxoValidationRPCBatchSize = batchSz
+	i.utxoValidationMu.Unlock()
+}
+
+func (i *UTXOIndexer) getUTXOValidationSettings() (*utxoValidationCache, int, int) {
+	if i == nil {
+		return nil, 0, 0
+	}
+	i.utxoValidationMu.RLock()
+	cache := i.utxoValidationCache
+	maxPerReq := i.utxoValidationMaxPerReq
+	batchSz := i.utxoValidationRPCBatchSize
+	i.utxoValidationMu.RUnlock()
+	return cache, maxPerReq, batchSz
+}
+
+func (i *UTXOIndexer) InvalidateValidationOutPoint(txID string, vout uint32) {
+	cache, _, _ := i.getUTXOValidationSettings()
+	if cache != nil {
+		cache.invalidateOutPoint(txID, vout)
+	}
+}
+
+func (i *UTXOIndexer) InvalidateValidationOutPointKey(key string) {
+	cache, _, _ := i.getUTXOValidationSettings()
+	if cache != nil {
+		cache.invalidateOutPointKey(key)
+	}
+}
+
+func (i *UTXOIndexer) InvalidateAllValidationCache() {
+	cache, _, _ := i.getUTXOValidationSettings()
+	if cache != nil {
+		cache.invalidateAll()
+	}
+}
+
+func (i *UTXOIndexer) UTXOValidationStats() UTXOValidationStats {
+	cache, maxPerReq, batchSz := i.getUTXOValidationSettings()
+	stats := UTXOValidationStats{
+		CacheEnabled:  cache != nil,
+		RPCCallsTotal: i.utxoValidationRPCCalls.Load(),
+		SkippedTotal:  i.utxoValidationSkippedTotal.Load(),
+		MaxPerRequest: maxPerReq,
+		RPCBatchSize:  batchSz,
+	}
+	if cache != nil {
+		stats.CacheHits = cache.hits.Load()
+		stats.CacheMisses = cache.misses.Load()
+		stats.CacheEntries = cache.entryCnt.Load()
+	}
+	return stats
+}
+
 func (i *UTXOIndexer) ValidateConfirmedUTXO(txID string, index uint32, address string, amount uint64) (bool, error) {
+	return i.ValidateConfirmedUTXOContext(context.Background(), txID, index, address, amount)
+}
+
+func (i *UTXOIndexer) ValidateConfirmedUTXOContext(ctx context.Context, txID string, index uint32, address string, amount uint64) (bool, error) {
 	if i == nil || !i.validateConfirmedUTXOs || i.utxoValidator == nil {
 		return true, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if detailCtxValidator, ok := i.utxoValidator.(ConfirmedUTXODetailContextValidator); ok {
+		return detailCtxValidator.ValidateUTXOContext(ctx, txID, index, address, amount)
+	}
 	if detailValidator, ok := i.utxoValidator.(ConfirmedUTXODetailValidator); ok {
 		return detailValidator.ValidateUTXO(txID, index, address, amount)
+	}
+	if ctxValidator, ok := i.utxoValidator.(ConfirmedUTXOContextValidator); ok {
+		return ctxValidator.IsUnspentContext(ctx, txID, index)
 	}
 	return i.utxoValidator.IsUnspent(txID, index)
 }
@@ -874,6 +1030,11 @@ func (i *UTXOIndexer) indexIncome(block *Block, allBlock *Block, blockTimeStr st
 			return 0, 0, err
 		} else {
 			addressNum = len(addressIncomeMap)
+			if g := i.getAddressQueryGuard(); g != nil {
+				for addr := range addressIncomeMap {
+					g.InvalidateAddress(addr)
+				}
+			}
 		}
 		if len(mempoolIncomeKeys) > 0 && i.mempoolManager != nil && !reindex && blockHeight > CleanedHeight {
 			//log.Printf("Deleting %d mempool income records for block height %d,first key:%s", len(mempoolIncomeKeys), blockHeight, mempoolIncomeKeys[0])
@@ -1443,6 +1604,11 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 			return 0, fmt.Errorf("failed to merge address results: %w", err)
 		} else {
 			cnt = inCnt
+			if g := i.getAddressQueryGuard(); g != nil {
+				for addr := range spendRows {
+					g.InvalidateAddress(addr)
+				}
+			}
 		}
 
 		// Swap spend ledger rows + retire the matching mempool swap spends.
@@ -1523,6 +1689,12 @@ func (i *UTXOIndexer) processSpend(block *Block, allBlock *Block, blockTimeStr s
 				}
 				syslogs.InsertErrLog(errMsg)
 				log.Printf("Failed to delete mempool spend records: %v", err)
+			}
+		}
+		// Invalidate any cached "unspent" validation verdicts for spent outpoints.
+		if valCache, _, _ := i.getUTXOValidationSettings(); valCache != nil {
+			for _, pt := range batchPoints {
+				valCache.invalidateOutPointKey(pt)
 			}
 		}
 		// Clean up current batch
@@ -1655,6 +1827,9 @@ func (i *UTXOIndexer) ResetConfirmedHistoryForReindex() error {
 		return true
 	})
 	atomic.StoreInt64(&i.memUTXOCount, 0)
+
+	i.InvalidateAllAddressQueryCache()
+	i.InvalidateAllValidationCache()
 
 	if i.metaStore != nil {
 		if err := i.setBalanceIndexReady(false); err != nil {

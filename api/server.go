@@ -1,14 +1,17 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -45,6 +48,10 @@ type Server struct {
 	getOrderbookUTXOsFn  func(codehash, cursor string, limit int, includeSpent, includeMempool bool) (*indexer.OrderbookUTXOsPage, error)
 	getOrderbookEventsFn func(afterSeq uint64, limit int) (*indexer.OrderbookEventsPage, error)
 	walletGatewayEnabled bool
+
+	httpSrvMu    sync.Mutex
+	httpSrv      *http.Server
+	apiServerCfg config.APIServerConfig
 }
 
 func NewServer(indexer *indexer.UTXOIndexer, metaStore *storage.MetaStore, stopCh <-chan struct{}) *Server {
@@ -68,6 +75,16 @@ func (s *Server) SetMempoolManager(mempoolMgr *mempool.MempoolManager, bcClient 
 	s.bcClient = bcClient
 	if mempoolMgr != nil {
 		mempoolMgr.SetChainClient(bcClient)
+		if s.indexer != nil {
+			mempoolMgr.SetMutationHooks(
+				s.indexer.InvalidateAddressQueryCache,
+				s.indexer.InvalidateValidationOutPoint,
+				func() {
+					s.indexer.InvalidateAllAddressQueryCache()
+					s.indexer.InvalidateAllValidationCache()
+				},
+			)
+		}
 	}
 	if s.bcClient != nil && s.indexer != nil {
 		s.bcClient.SetTxIDAliasResolver(s.indexer)
@@ -593,6 +610,27 @@ func (s *Server) getRichList(c *gin.Context) {
 	})
 }
 
+func (s *Server) writeAddressQueryError(c *gin.Context, err error) {
+	if errors.Is(err, indexer.ErrHeavyQueryBusy) {
+		retryAfter := 2
+		if config.GlobalConfig != nil && config.GlobalConfig.AddressQuery.RetryAfterSeconds > 0 {
+			retryAfter = config.GlobalConfig.AddressQuery.RetryAfterSeconds
+		}
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		c.AbortWithStatus(499)
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+}
+
 func (s *Server) getBalance(c *gin.Context) {
 	address := c.Query("address")
 	if address == "" {
@@ -605,9 +643,9 @@ func (s *Server) getBalance(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsafeValue parameter must be a valid integer"})
 		return
 	}
-	balance, err := s.indexer.GetBalance(address, dustThreshold)
+	balance, _, err := s.indexer.GetBalanceWithMeta(c.Request.Context(), address, dustThreshold)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		s.writeAddressQueryError(c, err)
 		return
 	}
 
@@ -621,10 +659,15 @@ func (s *Server) getUTXOs(c *gin.Context) {
 		return
 	}
 
-	utxos, err := s.indexer.GetUTXOs(address)
+	utxos, meta, err := s.indexer.GetUTXOsWithMeta(c.Request.Context(), address)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		s.writeAddressQueryError(c, err)
 		return
+	}
+	if meta.ValidationSkipped > 0 {
+		c.Header("X-UTXO-Validation-Truncated", "true")
+		c.Header("X-UTXO-Validation-Skipped", strconv.Itoa(meta.ValidationSkipped))
+		c.Header("X-UTXO-Validation-Checked", strconv.Itoa(meta.ValidationChecked))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -640,9 +683,9 @@ func (s *Server) getSpendUTXOs(c *gin.Context) {
 		return
 	}
 
-	utxos, err := s.indexer.GetSpendUTXOs(address)
+	utxos, _, err := s.indexer.GetSpendUTXOsWithMeta(c.Request.Context(), address)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		s.writeAddressQueryError(c, err)
 		return
 	}
 
@@ -700,14 +743,77 @@ func (s *Server) getMempoolUTXOs(c *gin.Context) {
 	})
 }
 
+// ConfigureHTTPServer sets HTTP timeout, graceful shutdown, and access-log
+// options from config. Must be called before Start.
+func (s *Server) ConfigureHTTPServer(cfg config.APIServerConfig) {
+	s.httpSrvMu.Lock()
+	s.apiServerCfg = cfg
+	s.httpSrvMu.Unlock()
+}
+
+func (s *Server) buildHTTPServer(addr string) *http.Server {
+	s.httpSrvMu.Lock()
+	cfg := s.apiServerCfg
+	s.httpSrvMu.Unlock()
+
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: s.Router,
+	}
+	if cfg.ReadHeaderTimeoutSeconds > 0 {
+		srv.ReadHeaderTimeout = time.Duration(cfg.ReadHeaderTimeoutSeconds) * time.Second
+	}
+	if cfg.ReadTimeoutSeconds > 0 {
+		srv.ReadTimeout = time.Duration(cfg.ReadTimeoutSeconds) * time.Second
+	}
+	if cfg.WriteTimeoutSeconds > 0 {
+		srv.WriteTimeout = time.Duration(cfg.WriteTimeoutSeconds) * time.Second
+	}
+	if cfg.IdleTimeoutSeconds > 0 {
+		srv.IdleTimeout = time.Duration(cfg.IdleTimeoutSeconds) * time.Second
+	}
+	return srv
+}
+
 func (s *Server) Start(addr string) error {
-	// Start the server
-	err := s.Router.Run(addr)
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+		log.Fatalf("Failed to listen on %s: %v", addr, err)
+		return err
+	}
+	return s.StartWithListener(ln)
+}
+
+// StartWithListener serves HTTP on an existing net.Listener and stores the
+// *http.Server so Shutdown can drain in-flight requests cleanly before Pebble
+// stores close.
+func (s *Server) StartWithListener(ln net.Listener) error {
+	srv := s.buildHTTPServer(ln.Addr().String())
+	s.httpSrvMu.Lock()
+	s.httpSrv = srv
+	s.httpSrvMu.Unlock()
+
+	err := srv.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("HTTP server exited with error: %v", err)
 		return err
 	}
 	return nil
+}
+
+// Shutdown stops accepting new connections and waits for in-flight HTTP
+// requests to complete until ctx expires. Safe to call if Start was never run.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.httpSrvMu.Lock()
+	srv := s.httpSrv
+	s.httpSrvMu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.Shutdown(ctx)
 }
 
 func (s *Server) getHistoryUTXOs(c *gin.Context) {
@@ -720,9 +826,9 @@ func (s *Server) getHistoryUTXOs(c *gin.Context) {
 	limit := c.DefaultQuery("limit", "10")
 	confirmedOnly := c.DefaultQuery("confirmedOnly", "false")
 	sortOrder := c.DefaultQuery("sort", "desc")
-	utxos, total, err := s.indexer.GetHistoryUTXOsWithOptions(address, page, limit, confirmedOnly, sortOrder)
+	utxos, total, _, err := s.indexer.GetHistoryUTXOsWithMeta(c.Request.Context(), address, page, limit, confirmedOnly, sortOrder)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		s.writeAddressQueryError(c, err)
 		return
 	}
 

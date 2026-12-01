@@ -402,6 +402,15 @@ func (idx *UTXOIndexer) DoDelete(block *Block) error {
 			return fmt.Errorf("batch delete failed: %w", err)
 		}
 	}
+	if g := idx.getAddressQueryGuard(); g != nil {
+		for addr := range block.IncomeData {
+			g.InvalidateAddress(addr)
+		}
+		for addr := range block.SpendData {
+			g.InvalidateAddress(addr)
+		}
+	}
+	idx.InvalidateAllValidationCache()
 
 	// MVC swap whitelist rows created by this block: drop the outpoint
 	// metadata, then remove the exact income/spend ledger segments. Empty on

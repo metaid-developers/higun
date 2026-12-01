@@ -46,6 +46,78 @@ type MempoolManager struct {
 	chainClient     *blockchain.Client // Node client for read-only address fallbacks
 	zmqClient       []*ZMQClient
 	basePath        string // Data directory base path
+
+	mutationHookMu  sync.RWMutex
+	onAddressChange func(address string)
+	onSpendOutPoint func(txid string, vout uint32)
+	onMempoolReset  func()
+}
+
+// SetMutationHooks installs callbacks invoked whenever mempool income/spend
+// state changes so the indexer can immediately invalidate address query caches
+// and confirmed UTXO validation caches (keeping 0-conf spends immediately visible).
+func (m *MempoolManager) SetMutationHooks(onAddress func(string), onSpendOutPoint func(string, uint32), onReset func()) {
+	if m == nil {
+		return
+	}
+	m.mutationHookMu.Lock()
+	m.onAddressChange = onAddress
+	m.onSpendOutPoint = onSpendOutPoint
+	m.onMempoolReset = onReset
+	m.mutationHookMu.Unlock()
+}
+
+func (m *MempoolManager) notifyAddressChange(address string) {
+	if m == nil || address == "" {
+		return
+	}
+	m.mutationHookMu.RLock()
+	fn := m.onAddressChange
+	m.mutationHookMu.RUnlock()
+	if fn != nil {
+		fn(address)
+	}
+}
+
+func (m *MempoolManager) notifySpendOutPoint(txid string, vout uint32) {
+	if m == nil || txid == "" {
+		return
+	}
+	m.mutationHookMu.RLock()
+	fn := m.onSpendOutPoint
+	m.mutationHookMu.RUnlock()
+	if fn != nil {
+		fn(txid, vout)
+	}
+}
+
+func (m *MempoolManager) notifyMempoolReset() {
+	if m == nil {
+		return
+	}
+	m.mutationHookMu.RLock()
+	fn := m.onMempoolReset
+	m.mutationHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (m *MempoolManager) notifyAddressKeys(keys []string) {
+	if m == nil || len(keys) == 0 {
+		return
+	}
+	m.mutationHookMu.RLock()
+	fn := m.onAddressChange
+	m.mutationHookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	for _, k := range keys {
+		if idx := strings.IndexByte(k, '_'); idx > 0 {
+			fn(k[:idx])
+		}
+	}
 }
 
 // NewMempoolManager creates a new mempool manager
@@ -234,6 +306,7 @@ func (m *MempoolManager) processOutputs(tx *wire.MsgTx, timeStr string) error {
 			log.Printf("Failed to store mempool UTXO index %s -> %s: %v", utxoID, address, err)
 			continue
 		}
+		m.notifyAddressChange(address)
 		//address@amount@timestamp
 		utxoData = append(utxoData, common.ConcatBytesOptimized([]string{address, value, timeStr}, "@"))
 	}
@@ -281,6 +354,8 @@ func (m *MempoolManager) processInputs(tx *wire.MsgTx, timeStr string) error {
 		spentUtxoID := address + "_" + prevTxHash + ":" + prevOutputIndex + "_" + timeStr
 		// Store spent UTXO ID to mempool spend database
 		m.MempoolSpendDB.AddMempolRecord(spentUtxoID, []byte(txHash))
+		m.notifyAddressChange(address)
+		m.notifySpendOutPoint(prevTxHash, in.PreviousOutPoint.Index)
 	}
 
 	return nil
@@ -461,6 +536,8 @@ func (m *MempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.Utxo, spendT
 		err := m.MempoolIncomeDB.DeleteMempolRecordByPreKey(delKey)
 		if err != nil {
 			log.Printf("Failed to delete mempool income record %s: %v", utxo.TxID, err)
+		} else {
+			m.notifyAddressChange(utxo.Address)
 		}
 		//log.Printf("Cleaned mempool record for transaction %s", txid)
 	}
@@ -489,6 +566,8 @@ func (m *MempoolManager) ProcessNewBlockTxs(incomeUtxoList []common.Utxo, spendT
 		err = m.MempoolSpendDB.DeleteMempolRecordByPreKey(delKey)
 		if err != nil {
 			log.Printf("Failed to delete mempool spend record %s: %v", txid, err)
+		} else {
+			m.notifyAddressChange(address)
 		}
 	}
 	return nil
@@ -652,11 +731,13 @@ func (m *MempoolManager) ReconcileStaleEntries(bcClient interface{}, maxAge time
 		if err = m.MempoolIncomeDB.BatchDeleteMempolRecord(incomeKeys); err != nil {
 			return 0, fmt.Errorf("Failed to delete stale mempool income records: %w", err)
 		}
+		m.notifyAddressKeys(incomeKeys)
 	}
 	if len(spendKeys) > 0 {
 		if err = m.MempoolSpendDB.BatchDeleteMempolRecord(spendKeys); err != nil {
 			return 0, fmt.Errorf("Failed to delete stale mempool spend records: %w", err)
 		}
+		m.notifyAddressKeys(spendKeys)
 	}
 	swapRemoved, swapErr := m.reconcileSwapStaleEntries(live, cutoff)
 	if swapErr != nil {
@@ -881,6 +962,7 @@ func (m *MempoolManager) CleanAllMempool() error {
 		client.AddTopic("rawtx", m.HandleRawTransaction)
 	}
 
+	m.notifyMempoolReset()
 	log.Println("Mempool data completely reset")
 	return nil
 }
@@ -986,6 +1068,7 @@ func (m *MempoolManager) RebuildMempool() error {
 		client.AddTopic("rawtx", m.HandleRawTransaction)
 	}
 
+	m.notifyMempoolReset()
 	log.Println("Mempool data completely rebuilt")
 	return nil
 }
