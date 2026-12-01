@@ -192,7 +192,6 @@ func (i *UTXOIndexer) getBalanceFromHistoryContext(
 		}
 	}
 
-	spendMap := make(map[string]struct{})
 	var income int64
 	var spend int64
 	var mempoolIncome int64
@@ -200,87 +199,133 @@ func (i *UTXOIndexer) getBalanceFromHistoryContext(
 	var mempoolUtxoCount int64
 	var utxoCount int64
 	var unsafeFee int64
-	mempoolCheckTxMap := make(map[string]int64)
 
-	if !probedLight {
-		var spErr error
-		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
-		if spErr != nil {
-			spendData = nil
+	// Pre-extract mempool spend keys (typically tiny) so we only track amounts
+	// for outpoints actually spent in mempool instead of storing all confirmed
+	// outpoints in a second giant map.
+	var mempoolSpendMap map[string]struct{}
+	var mempoolSpendSet outpointSet
+	var mempoolSpendAmounts map[string]int64
+	if i.mempoolManager != nil && len(mempoolSpendData) > 0 {
+		mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
+		if len(mempoolSpendMap) > 0 {
+			mempoolSpendSet = newOutpointSet(len(mempoolSpendMap))
+			for txPoint := range mempoolSpendMap {
+				mempoolSpendSet.addStringPoint(txPoint)
+			}
+			mempoolSpendAmounts = make(map[string]int64, len(mempoolSpendMap))
 		}
 	}
-	if len(spendData) > 0 {
-		for idx, spendTx := range strings.Split(string(spendData), ",") {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return Balance{}, meta, err
+
+	var spendSet outpointSet
+	spendBytes := 0
+	scanSpend := func(raw []byte) error {
+		spendBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
+		}
+		spendSet = newOutpointSet(estimateCommaItems(raw))
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			point := firstAtField(seg)
+			if len(point) == 0 {
+				return nil
+			}
+			spendSet.addPointBytes(point)
+			return nil
+		})
+	}
+	if probedLight {
+		if err = scanSpend(spendData); err != nil {
+			return Balance{}, meta, err
+		}
+	} else if i.spendStore != nil {
+		vErr := i.spendStore.ViewWithShard(addrKey, scanSpend)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return Balance{}, meta, ctx.Err()
+			}
+		}
+	}
+
+	var incomeSet outpointSet
+	incomeBytes := 0
+	hasMempoolSpends := len(mempoolSpendMap) > 0
+	scanIncome := func(raw []byte) error {
+		incomeBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
+		}
+		incomeSet = newOutpointSet(estimateCommaItems(raw))
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			txidBytes, voutBytes, amtBytes, ok := splitAt3(seg)
+			if !ok {
+				return nil
+			}
+			if cKey, isCompact := makeCompactOutpointBytes(txidBytes, voutBytes); isCompact {
+				if incomeSet.checkAndAddCompact(cKey) {
+					return nil
 				}
-			}
-			if spendTx == "" {
-				continue
-			}
-			arr := strings.Split(spendTx, "@")
-			if len(arr) < 1 {
-				continue
-			}
-			point := arr[0]
-			spendMap[point] = struct{}{}
-		}
-	}
-
-	// Get with shard info for debugging
-	incomeMap := make(map[string]struct{})
-	if !probedLight {
-		var incErr error
-		data, _, incErr = i.addressStore.GetWithShard(addrKey)
-		if incErr != nil {
-			data = nil
-		}
-		meta.RowBytes = len(data) + len(spendData)
-	}
-	if len(data) > 0 {
-		parts := strings.Split(string(data), ",")
-		for idx, part := range parts {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return Balance{}, meta, err
+				in, parseOK := parseInt64Bytes(amtBytes)
+				if !parseOK {
+					return nil
 				}
+				if spendSet.hasCompact(cKey) {
+					spend += in
+				} else {
+					if in < dustThreshold {
+						unsafeFee += in
+					}
+					utxoCount++
+				}
+				income += in
+				if hasMempoolSpends && mempoolSpendSet.hasCompact(cKey) {
+					mempoolSpendAmounts[string(txidBytes)+":"+string(voutBytes)] = in
+				}
+				return nil
 			}
-			incomes := strings.Split(part, "@")
-			if len(incomes) < 3 {
-				continue
+			if incomeSet.hasBytes(txidBytes, voutBytes) {
+				return nil
 			}
-			key := incomes[0] + ":" + incomes[1]
-			if _, exists := incomeMap[key]; exists {
-				continue
-			}
-			incomeMap[key] = struct{}{}
+			incomeSet.addBytes(txidBytes, voutBytes)
 
-			in, parseErr := strconv.ParseInt(incomes[2], 10, 64)
-			if parseErr != nil {
-				continue
+			in, parseOK := parseInt64Bytes(amtBytes)
+			if !parseOK {
+				return nil
 			}
-			if _, exists := spendMap[key]; exists {
+			if spendSet.hasBytes(txidBytes, voutBytes) {
 				spend += in
 			} else {
-				// 统计未花费的小额 UTXO
 				if in < dustThreshold {
 					unsafeFee += in
 				}
-				utxoCount += 1
+				utxoCount++
 			}
 			income += in
-			mempoolCheckTxMap[key] = in
+			if hasMempoolSpends && mempoolSpendSet.hasBytes(txidBytes, voutBytes) {
+				mempoolSpendAmounts[string(txidBytes)+":"+string(voutBytes)] = in
+			}
+			return nil
+		})
+	}
+	if probedLight {
+		if err = scanIncome(data); err != nil {
+			return Balance{}, meta, err
 		}
+	} else if i.addressStore != nil {
+		vErr := i.addressStore.ViewWithShard(addrKey, scanIncome)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return Balance{}, meta, ctx.Err()
+			}
+		}
+		meta.RowBytes = incomeBytes + spendBytes
 	}
 	if err = ctx.Err(); err != nil {
 		return Balance{}, meta, err
 	}
 	balance := income - spend
-	// Convert to BTC unit (1 BTC = 100,000,000 satoshis)
 	btcBalance := float64(balance) / 1e8
 
-	// Check if mempool manager is available before using it
 	var mempoolIncomeList []common.Utxo
 	if i.mempoolManager != nil {
 		mempoolIncomeList = getUtxoFromMempoolIncomeMap(mempoolIncomeData)
@@ -291,37 +336,29 @@ func (i *UTXOIndexer) getBalanceFromHistoryContext(
 		if parseErr != nil {
 			continue
 		}
-		// Check if mempool income is already in confirmed UTXOs
-		if _, exists := incomeMap[utxo.TxID]; exists {
-			continue // If confirmed, skip
+		if incomeSet.hasStringPoint(utxo.TxID) {
+			continue
 		}
-		//检查内存池的收入是否在已花费的UTXO中
-		if _, exists := spendMap[utxo.TxID]; exists {
-			continue // 如果已花费，则跳过
+		if spendSet.hasStringPoint(utxo.TxID) {
+			continue
 		}
-		// 如果是内存池的UTXO，则添加到结果中
-		mempoolIncome += in // 统计内存池中未花费的小额 UTXO
+		mempoolIncome += in
 		if in < dustThreshold {
 			unsafeFee += in
 		}
-		mempoolCheckTxMap[utxo.TxID] = in
-	}
-	var mempoolSpendMap map[string]struct{}
-	if i.mempoolManager != nil && mempoolSpendData != nil {
-		mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
-	} else {
-		mempoolSpendMap = make(map[string]struct{})
+		if hasMempoolSpends {
+			if _, ok := mempoolSpendMap[utxo.TxID]; ok {
+				mempoolSpendAmounts[utxo.TxID] = in
+			}
+		}
 	}
 	for txPoint := range mempoolSpendMap {
-		// 检查内存池的花费是否已经在出块的花费中
-		if _, exists := spendMap[txPoint]; exists {
-			continue // 如果已花费，则跳过
+		if spendSet.hasStringPoint(txPoint) {
+			continue
 		}
-		if _, exists := mempoolCheckTxMap[txPoint]; exists {
-			amount := mempoolCheckTxMap[txPoint]
+		if amount, exists := mempoolSpendAmounts[txPoint]; exists {
 			mempoolSpend += amount
-			mempoolUtxoCount += 1
-			// 如果花费的是小额 UTXO，从 unsafeFee 中减去
+			mempoolUtxoCount++
 			if amount < dustThreshold {
 				unsafeFee -= amount
 			}
@@ -342,10 +379,6 @@ func (i *UTXOIndexer) getBalanceFromHistoryContext(
 		UnsafeFeeSatoshi:        unsafeFee,
 		UnsafeFee:               float64(unsafeFee) / 1e8,
 	}
-	// Clean up memory
-	spendMap = nil
-	mempoolCheckTxMap = nil
-	incomeMap = nil
 	return balanceResult, meta, nil
 }
 func getUtxoFromMempoolIncomeMap(data map[string]string) (mempoolIncomeList []common.Utxo) {
@@ -438,133 +471,177 @@ func (i *UTXOIndexer) computeUTXOs(ctx context.Context, address string, guard *A
 		}
 	}
 
-	spendMap := make(map[string]struct{})
-	incomeMap := make(map[string]struct{})
-	mempoolCheckTxMap := make(map[string]int64)
-	var utxos []UTXO
-	var mempoolIncomeData, mempoolSpendData map[string]string
-	// 2. Get mempool UTXOs
+	var mempoolIncomeList []common.Utxo
+	var mempoolSpendMap map[string]struct{}
 	if i.mempoolManager != nil {
-		mempoolIncomeData, mempoolSpendData = i.mempoolManager.GetDataByAddress(address)
-		mempoolIncomeList := getUtxoFromMempoolIncomeMap(mempoolIncomeData)
+		mempoolIncomeData, mempoolSpendData := i.mempoolManager.GetDataByAddress(address)
+		mempoolIncomeList = getUtxoFromMempoolIncomeMap(mempoolIncomeData)
+		if len(mempoolSpendData) > 0 {
+			mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
+		}
+	}
+
+	// Build unified spent outpoint set (confirmed + mempool spends) FIRST so
+	// we can skip spent confirmed outputs during streaming without allocating
+	// intermediate UTXO structs or txid strings.
+	var spendSet outpointSet
+	spendBytes := 0
+	scanSpend := func(raw []byte) error {
+		spendBytes = len(raw)
+		hint := estimateCommaItems(raw) + len(mempoolSpendMap)
+		if hint > 0 {
+			spendSet = newOutpointSet(hint)
+		}
+		if len(raw) == 0 {
+			return nil
+		}
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			point := firstAtField(seg)
+			if len(point) == 0 {
+				return nil
+			}
+			spendSet.addPointBytes(point)
+			return nil
+		})
+	}
+	if probedLight {
+		if err = scanSpend(spendData); err != nil {
+			return nil, meta, err
+		}
+	} else if i.spendStore != nil {
+		vErr := i.spendStore.ViewWithShard(addrKey, scanSpend)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return nil, meta, ctx.Err()
+			}
+		}
+	}
+	if len(mempoolSpendMap) > 0 {
+		if !spendSet.initialized() {
+			spendSet = newOutpointSet(len(mempoolSpendMap))
+		}
+		for txPoint := range mempoolSpendMap {
+			spendSet.addStringPoint(txPoint)
+		}
+	}
+
+	// Seed incomeSet with mempool UTXOs first (preserving mempool-over-confirmed precedence).
+	var incomeSet outpointSet
+	if len(mempoolIncomeList) > 0 {
+		incomeSet = newOutpointSet(len(mempoolIncomeList))
 		for _, utxo := range mempoolIncomeList {
-			txArray := strings.Split(utxo.TxID, ":")
-			if len(txArray) < 2 {
+			colon := strings.IndexByte(utxo.TxID, ':')
+			if colon <= 0 || colon+1 >= len(utxo.TxID) {
 				continue
+			}
+			txID := utxo.TxID[:colon]
+			idxStr := utxo.TxID[colon+1:]
+			// Match original strings.Split(utxo.TxID, ":") behavior taking first two parts.
+			if nextColon := strings.IndexByte(idxStr, ':'); nextColon >= 0 {
+				idxStr = idxStr[:nextColon]
 			}
 			amount, parseErr := strconv.ParseInt(utxo.Amount, 10, 64)
 			if parseErr != nil {
 				continue
 			}
-			utxos = append(utxos, UTXO{
-				TxID:      txArray[0],
-				Index:     txArray[1],
-				Amount:    uint64(amount),
-				IsMempool: true,
-			})
-			incomeMap[utxo.TxID] = struct{}{}
-			mempoolCheckTxMap[utxo.TxID] = amount
+			incomeSet.addStringPoint(utxo.TxID)
+			if !spendSet.hasSplit(txID, idxStr) {
+				result = append(result, UTXO{
+					TxID:      txID,
+					Index:     idxStr,
+					Amount:    uint64(amount),
+					IsMempool: true,
+				})
+			}
 		}
 	}
 
-	if !probedLight {
-		data, _, _ = i.addressStore.GetWithShard(addrKey)
-		var spErr error
-		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
-		if spErr != nil {
-			spendData = nil
+	// Stream confirmed incomes directly from Pebble view without full-row copy.
+	incomeBytes := 0
+	scanIncome := func(raw []byte) error {
+		incomeBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
 		}
-		meta.RowBytes = len(data) + len(spendData)
-	}
-	// Get spent UTXOs
-	if len(spendData) > 0 {
-		for idx, spendTx := range strings.Split(string(spendData), ",") {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, meta, err
-				}
-			}
-			if spendTx == "" {
-				continue
-			}
-			arr := strings.Split(spendTx, "@")
-			if len(arr) < 1 {
-				continue
-			}
-			point := arr[0]
-			spendMap[point] = struct{}{}
+		estIncome := estimateCommaItems(raw)
+		if !incomeSet.initialized() {
+			incomeSet = newOutpointSet(estIncome)
 		}
-	}
-	// Process confirmed UTXOs
-	if len(data) > 0 {
-		parts := strings.Split(string(data), ",")
-		for idx, part := range parts {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, meta, err
+		// Pre-size result slice conservatively when we expect many live UTXOs.
+		estLive := estIncome - spendSet.lenCompact()
+		if estLive > 64 && cap(result) < len(result)+estLive {
+			grown := make([]UTXO, len(result), len(result)+estLive)
+			copy(grown, result)
+			result = grown
+		}
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			txidBytes, voutBytes, amtBytes, ok := splitAt3(seg)
+			if !ok {
+				return nil
+			}
+			if cKey, isCompact := makeCompactOutpointBytes(txidBytes, voutBytes); isCompact {
+				if incomeSet.checkAndAddCompact(cKey) {
+					return nil
 				}
+				in, parseOK := parseInt64Bytes(amtBytes)
+				if !parseOK {
+					return nil
+				}
+				if spendSet.hasCompact(cKey) {
+					return nil
+				}
+				if in <= 1000 {
+					return nil
+				}
+				result = append(result, UTXO{
+					TxID:      string(txidBytes),
+					Index:     formatVoutBytes(voutBytes),
+					Amount:    uint64(in),
+					IsMempool: false,
+				})
+				return nil
 			}
-			incomes := strings.Split(part, "@")
-			if len(incomes) < 3 {
-				continue
+			if incomeSet.hasBytes(txidBytes, voutBytes) {
+				return nil
 			}
-			key := incomes[0] + ":" + incomes[1]
-			if _, exists := incomeMap[key]; exists {
-				continue
-			}
-			incomeMap[key] = struct{}{}
+			incomeSet.addBytes(txidBytes, voutBytes)
 
-			in, parseErr := strconv.ParseInt(incomes[2], 10, 64)
-			if parseErr != nil {
-				continue
+			in, parseOK := parseInt64Bytes(amtBytes)
+			if !parseOK {
+				return nil
 			}
-			if _, exists := spendMap[key]; exists {
-				continue
+			if spendSet.hasBytes(txidBytes, voutBytes) {
+				return nil
 			}
 			if in <= 1000 {
-				continue
+				return nil
 			}
-			utxos = append(utxos, UTXO{
-				TxID:      incomes[0],
-				Index:     incomes[1],
+			result = append(result, UTXO{
+				TxID:      string(txidBytes),
+				Index:     formatVoutBytes(voutBytes),
 				Amount:    uint64(in),
 				IsMempool: false,
 			})
-			mempoolCheckTxMap[key] = in
-		}
+			return nil
+		})
 	}
-	if err = ctx.Err(); err != nil {
-		return nil, meta, err
-	}
-	// Check if mempool is spent
-	if len(mempoolCheckTxMap) > 0 {
-		var mempoolSpendMap map[string]struct{}
-		if i.mempoolManager != nil && mempoolSpendData != nil {
-			mempoolSpendMap = getUtxoFromMempoolSpendMap(mempoolSpendData)
-		} else {
-			mempoolSpendMap = make(map[string]struct{})
+	if probedLight {
+		if err = scanIncome(data); err != nil {
+			return nil, meta, err
 		}
-		for txPoint := range mempoolSpendMap {
-			if _, exists := mempoolCheckTxMap[txPoint]; exists {
-				spendMap[txPoint] = struct{}{}
+	} else if i.addressStore != nil {
+		vErr := i.addressStore.ViewWithShard(addrKey, scanIncome)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return nil, meta, ctx.Err()
 			}
 		}
-	}
-	// Final filter
-	for _, utxo := range utxos {
-		if _, exists := spendMap[utxo.TxID+":"+utxo.Index]; exists {
-			continue // If spent, skip
-		}
-		result = append(result, utxo)
+		meta.RowBytes = incomeBytes + spendBytes
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, meta, err
 	}
 	i.decorateUTXOs(result)
-	// Clean up memory
-	mempoolCheckTxMap = nil
-	spendMap = nil
-	incomeMap = nil
 	filtered, valErr := i.filterConfirmedUTXOsWithValidatorContext(ctx, address, result, &meta)
 	return filtered, meta, valErr
 }
@@ -835,24 +912,57 @@ func (i *UTXOIndexer) GetSpendUTXOsWithMeta(ctx context.Context, address string)
 			}
 		}
 	}
-	if !probedLight {
-		var spErr error
-		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
-		if spErr != nil {
-			return nil, meta, nil
+	scanSpend := func(raw []byte) error {
+		meta.RowBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
 		}
-		meta.RowBytes = len(spendData)
-	}
-	for idx, spendTx := range strings.Split(string(spendData), ",") {
-		if idx&ctxCheckIntervalMask == 0 {
-			if err = ctx.Err(); err != nil {
-				return nil, meta, err
+		// Copy once into a single immutable string so returned slices share one
+		// backing allocation instead of allocating one heap string per segment.
+		s := string(raw)
+		utxos = make([]string, 0, estimateCommaItems(raw))
+		pos := 0
+		if s[0] == ',' {
+			pos = 1
+		}
+		idx := 0
+		for pos < len(s) {
+			if idx&ctxCheckIntervalMask == 0 {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+			}
+			idx++
+			rel := strings.IndexByte(s[pos:], ',')
+			var seg string
+			if rel < 0 {
+				seg = s[pos:]
+				pos = len(s)
+			} else {
+				seg = s[pos : pos+rel]
+				pos += rel + 1
+			}
+			if seg != "" {
+				utxos = append(utxos, seg)
 			}
 		}
-		if spendTx == "" {
-			continue
+		return nil
+	}
+	if probedLight {
+		if err = scanSpend(spendData); err != nil {
+			return nil, meta, err
 		}
-		utxos = append(utxos, spendTx)
+		return utxos, meta, nil
+	}
+	if i.spendStore == nil {
+		return nil, meta, nil
+	}
+	vErr := i.spendStore.ViewWithShard(addrKey, scanSpend)
+	if vErr != nil {
+		if ctx.Err() != nil {
+			return nil, meta, ctx.Err()
+		}
+		return nil, meta, nil
 	}
 	return utxos, meta, nil
 }
@@ -1275,51 +1385,62 @@ func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, 
 	}
 
 	txMap := make(map[string]*HistoryTx)
-	outpointAmountMap := make(map[string]uint64)
+	var outpointAmountMap outpointUint64Map
 
 	getTx := func(txid string, ts int64, isMempool bool) *HistoryTx {
 		if !validHistoryTxID(txid) {
 			return nil
 		}
-		if _, ok := txMap[txid]; !ok {
-			txMap[txid] = &HistoryTx{
-				TxID:          txid,
-				Timestamp:     time.Unix(ts, 0).Format("2006-01-02 15:04:05"),
-				TimestampUnix: ts,
-				IsMempool:     isMempool,
-				Confirmations: historyConfirmations(isMempool),
-			}
+		if existing, ok := txMap[txid]; ok {
+			return existing
 		}
-		return txMap[txid]
+		entry := &HistoryTx{
+			TxID:          txid,
+			Timestamp:     time.Unix(ts, 0).Format("2006-01-02 15:04:05"),
+			TimestampUnix: ts,
+			IsMempool:     isMempool,
+			Confirmations: historyConfirmations(isMempool),
+		}
+		txMap[txid] = entry
+		return entry
 	}
 
 	// 1. Confirmed Income
-	if !probedLight {
-		data, _, _ = i.addressStore.GetWithShard(addrKey)
-	}
-	if len(data) > 0 {
-		parts := strings.Split(string(data), ",")
-		for idx, part := range parts {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, meta, err
+	incomeBytes := 0
+	scanIncome := func(raw []byte) error {
+		incomeBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
+		}
+		outpointAmountMap = newOutpointUint64Map(estimateCommaItems(raw))
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			txidBytes, voutBytes, amtBytes, tsBytes, ok := splitAt4(seg)
+			if !ok {
+				return nil
+			}
+			amount, parseOK := parseUint64Bytes(amtBytes)
+			if !parseOK {
+				return nil
+			}
+			timestamp, _ := parseInt64Bytes(tsBytes)
+			outpointAmountMap.setBytes(txidBytes, voutBytes, amount)
+			if validHistoryTxIDBytes(txidBytes) {
+				if tx := getTx(string(txidBytes), timestamp, false); tx != nil {
+					tx.Income += amount
 				}
 			}
-			incomes := strings.Split(part, "@")
-			if len(incomes) < 4 {
-				continue
-			}
-			amount, parseErr := strconv.ParseUint(incomes[2], 10, 64)
-			if parseErr != nil {
-				continue
-			}
-			timestamp, _ := strconv.ParseInt(incomes[3], 10, 64)
-
-			outpoint := incomes[0] + ":" + incomes[1]
-			outpointAmountMap[outpoint] = amount
-
-			if tx := getTx(incomes[0], timestamp, false); tx != nil {
-				tx.Income += amount
+			return nil
+		})
+	}
+	if probedLight {
+		if err = scanIncome(data); err != nil {
+			return nil, meta, err
+		}
+	} else if i.addressStore != nil {
+		vErr := i.addressStore.ViewWithShard(addrKey, scanIncome)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return nil, meta, ctx.Err()
 			}
 		}
 	}
@@ -1327,6 +1448,9 @@ func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, 
 	// 2. Mempool Data
 	if i.mempoolManager != nil {
 		mempoolIncomeData, mempoolSpendData := i.mempoolManager.GetDataByAddress(address)
+		if len(mempoolIncomeData) > 0 && outpointAmountMap.compact == nil {
+			outpointAmountMap = newOutpointUint64Map(len(mempoolIncomeData))
+		}
 
 		// Mempool Income
 		for k, v := range mempoolIncomeData {
@@ -1340,7 +1464,7 @@ func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, 
 
 			outpointParts := strings.Split(outpoint, ":")
 			if len(outpointParts) == 2 {
-				outpointAmountMap[outpoint] = amount
+				outpointAmountMap.setStringPoint(outpoint, amount)
 				if tx := getTx(outpointParts[0], timestamp, true); tx != nil {
 					tx.Income += amount
 				}
@@ -1356,7 +1480,7 @@ func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, 
 			outpoint := arr[1]
 			timestamp, _ := strconv.ParseInt(arr[2], 10, 64)
 
-			amount := outpointAmountMap[outpoint]
+			amount := outpointAmountMap.getStringPoint(outpoint)
 
 			if validHistoryTxID(v) {
 				tx := getTx(v, timestamp, true)
@@ -1366,39 +1490,39 @@ func (i *UTXOIndexer) computeHistoryTxList(ctx context.Context, address string, 
 	}
 
 	// 3. Confirmed Spend
-	if !probedLight {
-		var spErr error
-		spendData, _, spErr = i.spendStore.GetWithShard(addrKey)
-		if spErr != nil {
-			spendData = nil
+	spendBytes := 0
+	scanSpend := func(raw []byte) error {
+		spendBytes = len(raw)
+		if len(raw) == 0 {
+			return nil
 		}
-		meta.RowBytes = len(data) + len(spendData)
-	}
-	if len(spendData) > 0 {
-		for idx, spendTx := range strings.Split(string(spendData), ",") {
-			if idx&ctxCheckIntervalMask == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, meta, err
-				}
+		return forEachCommaSegment(ctx, raw, func(seg []byte) error {
+			outpointBytes, tsBytes, spendingTxBytes, ok := splitAt3(seg)
+			if !ok {
+				return nil
 			}
-			if spendTx == "" {
-				continue
-			}
-			arr := strings.Split(spendTx, "@")
-			if len(arr) < 2 {
-				continue
-			}
-			outpoint := arr[0]
-			timestamp, _ := strconv.ParseInt(arr[1], 10, 64)
-			amount := outpointAmountMap[outpoint]
-
-			if len(arr) >= 3 {
-				spendingTxID := arr[2]
-				if tx := getTx(spendingTxID, timestamp, false); tx != nil {
+			timestamp, _ := parseInt64Bytes(tsBytes)
+			amount := outpointAmountMap.getPointBytes(outpointBytes)
+			if validHistoryTxIDBytes(spendingTxBytes) {
+				if tx := getTx(string(spendingTxBytes), timestamp, false); tx != nil {
 					tx.Spend += amount
 				}
 			}
+			return nil
+		})
+	}
+	if probedLight {
+		if err = scanSpend(spendData); err != nil {
+			return nil, meta, err
 		}
+	} else if i.spendStore != nil {
+		vErr := i.spendStore.ViewWithShard(addrKey, scanSpend)
+		if vErr != nil && !errors.Is(vErr, storage.ErrNotFound) {
+			if ctx.Err() != nil {
+				return nil, meta, ctx.Err()
+			}
+		}
+		meta.RowBytes = incomeBytes + spendBytes
 	}
 
 	// Convert map to slice

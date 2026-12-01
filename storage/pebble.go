@@ -582,17 +582,115 @@ func (m *dedupMerger) MergeOlder(value []byte) error {
 	return nil
 }
 
+type dedupSlot struct {
+	hash  uint64
+	start uint32
+	end   uint32 // 0 marks an empty slot since non-empty segments always have end > start >= 0
+}
+
+func nextPow2(n int) int {
+	if n <= 16 {
+		return 16
+	}
+	p := 16
+	for p < n && p > 0 {
+		p <<= 1
+	}
+	if p <= 0 {
+		return 1 << 30
+	}
+	return p
+}
+
 func (m *dedupMerger) Finish(includesBase bool) ([]byte, io.Closer, error) {
-	if len(m.buf) == 0 {
+	buf := m.buf
+	if len(buf) == 0 {
 		return nil, nil, nil
 	}
 	startedAt := time.Now()
+	inputBytes := len(buf)
+
+	// Guard against theoretical >4GiB single-row uint32 offset overflow.
+	if uint64(len(buf)) > uint64(^uint32(0)) {
+		return m.finishFallback(startedAt)
+	}
+
+	est := bytes.Count(buf, []byte{','}) + 1
+	// Keep load factor <= ~0.67 with a single pointer-free slice allocation.
+	tableSize := nextPow2(est + est/2 + 1)
+	mask := uint64(tableSize - 1)
+	table := make([]dedupSlot, tableSize)
+
+	out := make([]byte, 0, len(buf)+1)
+	uniqueCount := 0
+
+	start := 0
+	if buf[0] == ',' {
+		start = 1
+	}
+	for start < len(buf) {
+		relEnd := bytes.IndexByte(buf[start:], ',')
+		var end int
+		if relEnd < 0 {
+			end = len(buf)
+		} else {
+			end = start + relEnd
+		}
+		if end > start {
+			seg := buf[start:end]
+			h := xxhash.Sum64(seg)
+			idx := h & mask
+			dup := false
+			for {
+				slot := table[idx]
+				if slot.end == 0 {
+					table[idx] = dedupSlot{
+						hash:  h,
+						start: uint32(start),
+						end:   uint32(end),
+					}
+					break
+				}
+				if slot.hash == h && int(slot.end-slot.start) == len(seg) && bytes.Equal(buf[slot.start:slot.end], seg) {
+					dup = true
+					break
+				}
+				idx = (idx + 1) & mask
+			}
+			if !dup {
+				out = append(out, ',')
+				out = append(out, seg...)
+				uniqueCount++
+			}
+		}
+		if relEnd < 0 {
+			break
+		}
+		start = end + 1
+	}
+
+	if uniqueCount == 0 {
+		return nil, nil, nil
+	}
+
+	if inputBytes >= largeMergeValueLogThresholdBytes {
+		log.Printf(
+			"[PebbleMergeLargeValue] key_hash=%016x input_bytes=%d unique_segments=%d result_bytes=%d elapsed_ms=%d",
+			m.keyHash,
+			inputBytes,
+			uniqueCount,
+			len(out),
+			time.Since(startedAt).Milliseconds(),
+		)
+	}
+	return out, nil, nil
+}
+
+func (m *dedupMerger) finishFallback(startedAt time.Time) ([]byte, io.Closer, error) {
 	inputBytes := len(m.buf)
 	s := string(m.buf)
 	seen := make(map[string]struct{}, 16)
 	ordered := make([]string, 0, 16)
-
-	// Parse comma-separated segments, handling optional leading comma
 	start := 0
 	if len(s) > 0 && s[0] == ',' {
 		start = 1
@@ -618,11 +716,9 @@ func (m *dedupMerger) Finish(includesBase bool) ([]byte, io.Closer, error) {
 		}
 		start += end + 1
 	}
-
 	if len(ordered) == 0 {
 		return nil, nil, nil
 	}
-
 	result := "," + strings.Join(ordered, ",")
 	if inputBytes >= largeMergeValueLogThresholdBytes {
 		log.Printf(
