@@ -87,12 +87,20 @@ func (m *MempoolManager) GetSpendByAddress(address string) (spendUtxoList []comm
 func (m *MempoolManager) BatchDeleteIncom(list []string) (err error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.MempoolIncomeDB.BatchDeleteMempolRecord(list)
+	err = m.MempoolIncomeDB.BatchDeleteMempolRecord(list)
+	if err == nil {
+		m.notifyAddressKeys(list)
+	}
+	return err
 }
 func (m *MempoolManager) BatchDeleteSpend(list []string) (err error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.MempoolSpendDB.BatchDeleteMempolRecord(list)
+	err = m.MempoolSpendDB.BatchDeleteMempolRecord(list)
+	if err == nil {
+		m.notifyAddressKeys(list)
+	}
+	return err
 }
 func (m *MempoolManager) GetSpendUTXOs(txPoints []string) (spendMap map[string]struct{}, err error) {
 	m.mu.RLock()

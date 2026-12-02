@@ -178,3 +178,65 @@ func TestApplyGoMemoryLimitSetsAndRestoresRuntimeLimit(t *testing.T) {
 		t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, want)
 	}
 }
+
+func TestChooseMemoryBudgetDecouplesGoLimitFromSmallMemoryGB(t *testing.T) {
+	cgroupLimit := int64(10 << 30) // 10 GiB container (like .128)
+	twoGiB := int64(2 << 30)
+
+	// Default (UseCgroupForGoLimit=false): preserves legacy behavior (2 GiB * 65% = 1.3 GiB)
+	legacy := ChooseMemoryBudget(2, MemoryBudgetConfig{
+		UseCgroupLimit:        true,
+		GoMemoryLimitPercent:  65,
+		ReservePercent:        15,
+		ForceCgroupLimitBytes: cgroupLimit,
+	})
+	wantLegacyGo := int64(float64(twoGiB) * 0.65)
+	if legacy.GoMemoryLimitBytes != wantLegacyGo {
+		t.Fatalf("legacy GoMemoryLimitBytes = %d, want %d", legacy.GoMemoryLimitBytes, wantLegacyGo)
+	}
+
+	// Enabled (UseCgroupForGoLimit=true): GOMEMLIMIT uses 10 GiB cgroup (6.5 GiB),
+	// while Pebble cache/memtable stay anchored to memory_gb=2.
+	decoupled := ChooseMemoryBudget(2, MemoryBudgetConfig{
+		UseCgroupLimit:        true,
+		UseCgroupForGoLimit:   true,
+		GoMemoryLimitPercent:  65,
+		GOGC:                  50,
+		ReservePercent:        15,
+		PebbleCachePercent:    12,
+		PebbleMemTablePercent: 8,
+		ForceCgroupLimitBytes: cgroupLimit,
+	})
+	wantGo := int64(float64(cgroupLimit) * 0.65)
+	if decoupled.GoMemoryLimitBytes != wantGo {
+		t.Fatalf("decoupled GoMemoryLimitBytes = %d, want %d (6.5 GiB)", decoupled.GoMemoryLimitBytes, wantGo)
+	}
+	if decoupled.EffectiveMemoryBytes != twoGiB {
+		t.Fatalf("decoupled EffectiveMemoryBytes = %d, want 2 GiB", decoupled.EffectiveMemoryBytes)
+	}
+	wantCache := int64(float64(twoGiB) * 0.12)
+	if decoupled.PebbleCacheBytes != wantCache {
+		t.Fatalf("decoupled PebbleCacheBytes = %d, want 12%% of 2 GiB", decoupled.PebbleCacheBytes)
+	}
+	if decoupled.GOGC != 50 {
+		t.Fatalf("decoupled GOGC = %d, want 50", decoupled.GOGC)
+	}
+}
+
+func TestApplyGoMemoryLimitAppliesConfiguredGOGC(t *testing.T) {
+	origLimit := debug.SetMemoryLimit(-1)
+	origGOGC := debug.SetGCPercent(100)
+	debug.SetGCPercent(origGOGC)
+	defer func() {
+		debug.SetMemoryLimit(origLimit)
+		debug.SetGCPercent(origGOGC)
+	}()
+
+	ApplyGoMemoryLimit(MemoryBudget{
+		GoMemoryLimitBytes: 1 << 30,
+		GOGC:               60,
+	})
+	if got := debug.SetGCPercent(origGOGC); got != 60 {
+		t.Fatalf("applied GOGC = %d, want 60", got)
+	}
+}

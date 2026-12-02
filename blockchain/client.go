@@ -35,12 +35,14 @@ import (
 )
 
 type Client struct {
-	rpcClient         *rpcclient.Client
-	Rpc               *rpcclient.Client
-	cfg               *config.Config
-	params            *chaincfg.Params
-	adapter           ChainAdapter // New: Chain adapter
-	txIDAliasResolver TxIDAliasResolver
+	rpcClient            *rpcclient.Client
+	Rpc                  *rpcclient.Client
+	cfg                  *config.Config
+	params               *chaincfg.Params
+	adapter              ChainAdapter // New: Chain adapter
+	txIDAliasResolver    TxIDAliasResolver
+	validationHTTPMu     sync.Mutex
+	validationHTTPClient *http.Client
 }
 
 type TxIDAliasResolver interface {
@@ -382,8 +384,31 @@ func isTransactionNotFoundRPCError(err error) bool {
 		strings.Contains(message, "no such mempool or blockchain transaction")
 }
 
+func (c *Client) getValidationHTTPClient() *http.Client {
+	c.validationHTTPMu.Lock()
+	defer c.validationHTTPMu.Unlock()
+	if c.validationHTTPClient != nil {
+		return c.validationHTTPClient
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 32
+	c.validationHTTPClient = &http.Client{Transport: transport}
+	return c.validationHTTPClient
+}
+
+func (c *Client) validationRPCTimeout() time.Duration {
+	if c != nil && c.cfg != nil && c.cfg.UTXOValidationRPCTimeoutSeconds > 0 {
+		return time.Duration(c.cfg.UTXOValidationRPCTimeoutSeconds) * time.Second
+	}
+	return 3 * time.Second
+}
+
 func (c *Client) IsUnspent(txID string, index uint32) (bool, error) {
-	txOut, err := c.getTxOut(txID, index)
+	return c.IsUnspentContext(context.Background(), txID, index)
+}
+
+func (c *Client) IsUnspentContext(ctx context.Context, txID string, index uint32) (bool, error) {
+	txOut, err := c.getTxOutContext(ctx, txID, index)
 	if err != nil {
 		return false, err
 	}
@@ -391,10 +416,18 @@ func (c *Client) IsUnspent(txID string, index uint32) (bool, error) {
 }
 
 func (c *Client) ValidateUTXO(txID string, index uint32, address string, amount uint64) (bool, error) {
-	txOut, err := c.getTxOut(txID, index)
+	return c.ValidateUTXOContext(context.Background(), txID, index, address, amount)
+}
+
+func (c *Client) ValidateUTXOContext(ctx context.Context, txID string, index uint32, address string, amount uint64) (bool, error) {
+	txOut, err := c.getTxOutContext(ctx, txID, index)
 	if err != nil {
 		return false, err
 	}
+	return evaluateGetTxOutResult(txOut, txID, index, address, amount)
+}
+
+func evaluateGetTxOutResult(txOut *getTxOutResult, txID string, index uint32, address string, amount uint64) (bool, error) {
 	if txOut == nil {
 		return false, nil
 	}
@@ -428,11 +461,18 @@ type getTxOutResult struct {
 }
 
 func (c *Client) getTxOut(txID string, index uint32) (*getTxOutResult, error) {
+	return c.getTxOutContext(context.Background(), txID, index)
+}
+
+func (c *Client) getTxOutContext(ctx context.Context, txID string, index uint32) (*getTxOutResult, error) {
 	if c == nil || c.cfg == nil {
 		return nil, fmt.Errorf("rpc client not initialized")
 	}
 	if c.cfg.RPC.Host == "" || c.cfg.RPC.Port == "" {
 		return nil, fmt.Errorf("rpc host or port not configured")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	// MVC aliased txs: confirmed income rows and caller-supplied txids may
 	// use the public txid while the node only knows the node txid — querying
@@ -454,75 +494,25 @@ func (c *Client) getTxOut(txID string, index uint32) (*getTxOutResult, error) {
 		return nil, fmt.Errorf("invalid txid %s: %w", txID, err)
 	}
 
-	timeout := time.Duration(c.cfg.UTXOValidationRPCTimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-
-	params := []interface{}{txID, index, true}
-	body, err := json.Marshal(map[string]interface{}{
-		"jsonrpc": "1.0",
-		"id":      "higun-utxo-validation",
-		"method":  "gettxout",
-		"params":  params,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal gettxout request: %w", err)
-	}
-
-	url := fmt.Sprintf("http://%s:%s", c.cfg.RPC.Host, c.cfg.RPC.Port)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("create gettxout request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.cfg.RPC.User != "" || c.cfg.RPC.Password != "" {
-		req.SetBasicAuth(c.cfg.RPC.User, c.cfg.RPC.Password)
-	}
-
-	httpClient := &http.Client{Timeout: timeout}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call gettxout %s:%d: %w", txID, index, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("gettxout %s:%d returned HTTP %d", txID, index, resp.StatusCode)
-	}
-
-	var rpcResp struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	decoder := json.NewDecoder(resp.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(&rpcResp); err != nil {
-		return nil, fmt.Errorf("decode gettxout response for %s:%d: %w", txID, index, err)
-	}
-	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("gettxout %s:%d rpc error %d: %s", txID, index, rpcResp.Error.Code, rpcResp.Error.Message)
-	}
-	if len(rpcResp.Result) == 0 || strings.TrimSpace(string(rpcResp.Result)) == "null" {
-		// Original form returned null: retry once with the alias form before
-		// concluding "spent".
-		if aliasTxID != "" && aliasTxID != txID {
-			return c.queryGetTxOut(aliasTxID, index, txID)
-		}
-		return nil, nil
-	}
-	result, err := decodeGetTxOutResult(rpcResp.Result, txID, index)
+	result, err := c.queryGetTxOutContext(ctx, txID, index, txID)
 	if err != nil {
 		return nil, err
+	}
+	if result == nil && aliasTxID != "" && aliasTxID != txID {
+		// Original form returned null: retry once with the alias form before
+		// concluding "spent".
+		return c.queryGetTxOutContext(ctx, aliasTxID, index, txID)
 	}
 	return result, nil
 }
 
-// queryGetTxOut runs the gettxout RPC against txID and decodes the result,
-// with error messages attributed to originalTxID (the caller's form).
-func (c *Client) queryGetTxOut(txID string, index uint32, originalTxID string) (*getTxOutResult, error) {
+// queryGetTxOutContext runs the gettxout RPC against txID and decodes the
+// result, respecting ctx cancellation and per-RPC timeout, with error messages
+// attributed to originalTxID (the caller's form).
+func (c *Client) queryGetTxOutContext(ctx context.Context, txID string, index uint32, originalTxID string) (*getTxOutResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	params := []interface{}{txID, index, true}
 	body, err := json.Marshal(map[string]interface{}{
 		"jsonrpc": "1.0",
@@ -533,8 +523,11 @@ func (c *Client) queryGetTxOut(txID string, index uint32, originalTxID string) (
 	if err != nil {
 		return nil, fmt.Errorf("marshal gettxout request: %w", err)
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.validationRPCTimeout())
+	defer cancel()
+
 	url := fmt.Sprintf("http://%s:%s", c.cfg.RPC.Host, c.cfg.RPC.Port)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create gettxout request: %w", err)
 	}
@@ -542,13 +535,11 @@ func (c *Client) queryGetTxOut(txID string, index uint32, originalTxID string) (
 	if c.cfg.RPC.User != "" || c.cfg.RPC.Password != "" {
 		req.SetBasicAuth(c.cfg.RPC.User, c.cfg.RPC.Password)
 	}
-	timeout := time.Duration(c.cfg.UTXOValidationRPCTimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	httpClient := &http.Client{Timeout: timeout}
-	resp, err := httpClient.Do(req)
+	resp, err := c.getValidationHTTPClient().Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("call gettxout %s:%d: %w", originalTxID, index, err)
 	}
 	defer resp.Body.Close()
@@ -584,6 +575,180 @@ func decodeGetTxOutResult(raw json.RawMessage, txID string, index uint32) (*getT
 		return nil, fmt.Errorf("decode gettxout result for %s:%d: %w", txID, index, err)
 	}
 	return &result, nil
+}
+
+type getTxOutBatchReq struct {
+	txID         string
+	index        uint32
+	originalTxID string
+}
+
+// ValidateUTXOsBatch validates a slice of confirmed UTXOs using a JSON-RPC
+// batch request against gettxout. Preserves the degraded alias fallback
+// semantics: original forms are queried first in one batch, and only items
+// that returned null AND have a distinct MVC alias are retried in a second
+// batch.
+func (c *Client) ValidateUTXOsBatch(ctx context.Context, items []indexer.UTXOValidationItem) ([]bool, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if c == nil || c.cfg == nil {
+		return nil, fmt.Errorf("rpc client not initialized")
+	}
+	if c.cfg.RPC.Host == "" || c.cfg.RPC.Port == "" {
+		return nil, fmt.Errorf("rpc host or port not configured")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	primaryReqs := make([]getTxOutBatchReq, len(items))
+	aliasTxIDs := make([]string, len(items))
+	for k, item := range items {
+		if _, err := chainhash.NewHashFromStr(item.TxID); err != nil {
+			return nil, fmt.Errorf("invalid txid %s: %w", item.TxID, err)
+		}
+		primaryReqs[k] = getTxOutBatchReq{
+			txID:         item.TxID,
+			index:        item.Index,
+			originalTxID: item.TxID,
+		}
+		if resolved, ok, err := c.resolveMVCTxIDAlias(strings.ToLower(strings.TrimSpace(item.TxID))); err == nil && ok && resolved != "" && resolved != item.TxID {
+			aliasTxIDs[k] = resolved
+		}
+	}
+
+	txOuts, err := c.queryGetTxOutBatchContext(ctx, primaryReqs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Degraded second pass only for null results with a distinct MVC alias.
+	fallbackIndices := make([]int, 0)
+	fallbackReqs := make([]getTxOutBatchReq, 0)
+	for k, txOut := range txOuts {
+		if txOut == nil && aliasTxIDs[k] != "" {
+			fallbackIndices = append(fallbackIndices, k)
+			fallbackReqs = append(fallbackReqs, getTxOutBatchReq{
+				txID:         aliasTxIDs[k],
+				index:        items[k].Index,
+				originalTxID: items[k].TxID,
+			})
+		}
+	}
+	if len(fallbackReqs) > 0 {
+		fallbackOuts, fbErr := c.queryGetTxOutBatchContext(ctx, fallbackReqs)
+		if fbErr != nil {
+			return nil, fbErr
+		}
+		for fi, origIdx := range fallbackIndices {
+			txOuts[origIdx] = fallbackOuts[fi]
+		}
+	}
+
+	results := make([]bool, len(items))
+	for k, item := range items {
+		ok, evalErr := evaluateGetTxOutResult(txOuts[k], item.TxID, item.Index, item.Address, item.Amount)
+		if evalErr != nil {
+			return nil, evalErr
+		}
+		results[k] = ok
+	}
+	return results, nil
+}
+
+func (c *Client) queryGetTxOutBatchContext(ctx context.Context, reqs []getTxOutBatchReq) ([]*getTxOutResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload := make([]map[string]interface{}, len(reqs))
+	for k, r := range reqs {
+		payload[k] = map[string]interface{}{
+			"jsonrpc": "1.0",
+			"id":      k,
+			"method":  "gettxout",
+			"params":  []interface{}{r.txID, r.index, true},
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gettxout batch request: %w", err)
+	}
+
+	timeout := c.validationRPCTimeout()
+	if timeout < 5*time.Second {
+		timeout = 5 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	url := fmt.Sprintf("http://%s:%s", c.cfg.RPC.Host, c.cfg.RPC.Port)
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create gettxout batch request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.cfg.RPC.User != "" || c.cfg.RPC.Password != "" {
+		httpReq.SetBasicAuth(c.cfg.RPC.User, c.cfg.RPC.Password)
+	}
+	resp, err := c.getValidationHTTPClient().Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("call gettxout batch (%d items): %w", len(reqs), err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("gettxout batch (%d items) returned HTTP %d", len(reqs), resp.StatusCode)
+	}
+
+	var rpcResps []struct {
+		ID     json.RawMessage `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&rpcResps); err != nil {
+		return nil, fmt.Errorf("decode gettxout batch response (%d items): %w", len(reqs), err)
+	}
+	if len(rpcResps) != len(reqs) {
+		return nil, fmt.Errorf("gettxout batch response count mismatch: got %d want %d", len(rpcResps), len(reqs))
+	}
+
+	out := make([]*getTxOutResult, len(reqs))
+	seen := make([]bool, len(reqs))
+	for _, entry := range rpcResps {
+		var id int
+		if err := json.Unmarshal(entry.ID, &id); err != nil || id < 0 || id >= len(reqs) {
+			return nil, fmt.Errorf("invalid gettxout batch response id %s", string(entry.ID))
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate gettxout batch response id %d", id)
+		}
+		seen[id] = true
+		r := reqs[id]
+		if entry.Error != nil {
+			return nil, fmt.Errorf("gettxout %s:%d rpc error %d: %s", r.originalTxID, r.index, entry.Error.Code, entry.Error.Message)
+		}
+		if len(entry.Result) == 0 || strings.TrimSpace(string(entry.Result)) == "null" {
+			out[id] = nil
+			continue
+		}
+		decoded, decErr := decodeGetTxOutResult(entry.Result, r.originalTxID, r.index)
+		if decErr != nil {
+			return nil, decErr
+		}
+		out[id] = decoded
+	}
+	return out, nil
 }
 
 func rpcAmountToSatoshis(value json.Number) (uint64, error) {

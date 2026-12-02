@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -127,8 +128,24 @@ func main() {
 		wrapper := &blockchainClientWrapper{Client: bcClient}
 		idx.SetBlockchainClient(wrapper)
 		idx.SetConfirmedUTXOValidator(bcClient, cfg.UTXOValidationEnabled, cfg.UTXOValidationConcurrency)
+		idx.ConfigureUTXOValidationCache(indexer.UTXOValidationCacheConfig{
+			CacheEnabled:  cfg.UTXOValidationCacheEnabled,
+			MaxEntries:    cfg.UTXOValidationCacheMaxEntries,
+			UnspentTTLMS:  cfg.UTXOValidationCacheUnspentTTLMS,
+			SpentTTLMS:    cfg.UTXOValidationCacheSpentTTLMS,
+			MaxPerRequest: cfg.UTXOValidationMaxPerRequest,
+			RPCBatchSize:  cfg.UTXOValidationRPCBatchSize,
+		})
 		idx.SetConfirmedSpendNodeResolver(bcClient)
 	}
+
+	idx.ConfigureAddressQueryGuard(cfg.AddressQuery)
+	diagnostics.RegisterQueryStatsProvider(func() any {
+		return map[string]any{
+			"address_query":   idx.AddressQueryStats(),
+			"utxo_validation": idx.UTXOValidationStats(),
+		}
+	})
 
 	// Set mempool manager so indexer can query mempool UTXOs
 	if mempoolMgr != nil {
@@ -147,6 +164,7 @@ func main() {
 	}
 	// Pass mempool manager and blockchain client to API server
 	ApiServer = api.NewServer(idx, metaStore, stopCh)
+	ApiServer.ConfigureHTTPServer(cfg.APIServer)
 	ApiServer.SetMempoolManager(mempoolMgr, bcClient)
 	if cfg.Wallet.Enabled {
 		walletCfg := wallet.FromAppConfig(cfg.Wallet)
@@ -261,6 +279,22 @@ func main() {
 	<-stopCh
 	log.Println("Program is shutting down...")
 
+	// Gracefully drain in-flight HTTP requests before closing Pebble stores
+	// or the RPC client so handlers cannot hit "panic: pebble: closed".
+	if ApiServer != nil {
+		shutdownSec := cfg.APIServer.ShutdownTimeoutSeconds
+		if shutdownSec <= 0 {
+			shutdownSec = 15
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Duration(shutdownSec)*time.Second)
+		if err := ApiServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server graceful shutdown error: %v", err)
+		} else {
+			log.Println("HTTP server drained cleanly")
+		}
+		shutdownCancel()
+	}
+
 	// 关闭 mempool 管理器
 	// if mempoolMgr != nil {
 	// 	mempoolMgr.Stop()
@@ -327,7 +361,7 @@ func initConfig() (cfg *config.Config, params config.IndexerParams) {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
-	if cfg.MemoryBudget.ForceCgroupLimitBytes <= 0 && cfg.MemoryBudget.UseCgroupLimit {
+	if cfg.MemoryBudget.ForceCgroupLimitBytes <= 0 && (cfg.MemoryBudget.UseCgroupLimit || cfg.MemoryBudget.UseCgroupForGoLimit) {
 		cfg.MemoryBudget.ForceCgroupLimitBytes = config.DetectCgroupLimitBytes(cfg.MemoryBudget.CgroupRoot)
 	}
 	budget := config.ChooseMemoryBudget(cfg.MemoryGB, cfg.MemoryBudget)

@@ -19,6 +19,36 @@ import (
 	"github.com/metaid/utxo_indexer/config"
 )
 
+var (
+	queryStatsMu       sync.RWMutex
+	queryStatsProvider func() any
+	queryStatsExpOnce  sync.Once
+)
+
+// RegisterQueryStatsProvider attaches a live stats snapshot callback exposed
+// on /debug/query-stats and under expvar "higun_query_stats" on /debug/vars.
+func RegisterQueryStatsProvider(fn func() any) {
+	queryStatsMu.Lock()
+	queryStatsProvider = fn
+	queryStatsMu.Unlock()
+
+	queryStatsExpOnce.Do(func() {
+		expvar.Publish("higun_query_stats", expvar.Func(func() any {
+			return currentQueryStats()
+		}))
+	})
+}
+
+func currentQueryStats() any {
+	queryStatsMu.RLock()
+	fn := queryStatsProvider
+	queryStatsMu.RUnlock()
+	if fn == nil {
+		return map[string]any{"enabled": false}
+	}
+	return fn()
+}
+
 type memorySampler struct {
 	mu     sync.RWMutex
 	latest Snapshot
@@ -57,6 +87,12 @@ func StartServer(cfg config.DiagnosticsConfig, cgroupRoot string) (func(), error
 	mux.HandleFunc("/debug/memory", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(sampler.get()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+	mux.HandleFunc("/debug/query-stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(currentQueryStats()); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
